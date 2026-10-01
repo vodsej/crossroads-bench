@@ -1,0 +1,878 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>City Intersection Simulator</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { width:100%; height:100%; overflow:hidden; background:#141a26;
+    font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif; }
+  canvas { position:fixed; inset:0; display:block; }
+  #panel {
+    position:fixed; top:12px; left:12px; z-index:10; width:288px;
+    background:rgba(13,18,32,0.85); backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px);
+    border:1px solid rgba(255,255,255,0.12); border-radius:14px;
+    padding:12px 14px; color:#e8ecf4; box-shadow:0 10px 34px rgba(0,0,0,0.45);
+    user-select:none; -webkit-user-select:none;
+  }
+  .title { font-size:15px; font-weight:700; letter-spacing:0.4px; display:flex;
+    justify-content:space-between; align-items:center; margin-bottom:10px; }
+  #clock { font-size:12px; font-weight:600; color:#9fb4d8; background:rgba(255,255,255,0.08);
+    padding:2px 8px; border-radius:8px; }
+  .row { display:flex; align-items:center; gap:8px; margin-top:8px; flex-wrap:wrap; }
+  .row label { font-size:12px; color:#aeb9cf; width:100%; display:flex; justify-content:space-between; }
+  input[type=range] { width:100%; accent-color:#4da3ff; height:22px; cursor:pointer; }
+  .btns { display:flex; gap:4px; }
+  button {
+    background:rgba(255,255,255,0.09); color:#dfe6f2; border:1px solid rgba(255,255,255,0.14);
+    border-radius:8px; padding:5px 10px; font-size:12px; font-weight:600; cursor:pointer;
+    transition:background 0.15s;
+  }
+  button:hover { background:rgba(255,255,255,0.18); }
+  button.on { background:#2f6fd0; border-color:#4da3ff; color:#fff; }
+  #emergencyBtn { background:#b03030; border-color:#e05050; color:#fff; flex:1; }
+  #emergencyBtn:hover { background:#c93a3a; }
+  #emergencyBtn:disabled { background:#3a4356; border-color:#4a5468; color:#8a94a8; cursor:default; }
+  .stats { font-size:12px; color:#aeb9cf; gap:14px; }
+  .stats b { color:#fff; font-size:13px; }
+  .queues { gap:10px; }
+  .queues b { color:#ffd166; }
+  #phaseLabel { font-size:11px; color:#8fd0ff; background:rgba(77,163,255,0.12);
+    border:1px solid rgba(77,163,255,0.25); padding:3px 9px; border-radius:8px; width:auto; }
+  .hint { font-size:10px; color:#6b7690; margin-top:8px; }
+  @media (max-width:640px) {
+    #panel { top:auto; bottom:8px; left:8px; right:8px; width:auto; padding:9px 11px;
+      border-radius:12px; }
+    .title { font-size:13px; margin-bottom:6px; }
+    .row { margin-top:5px; gap:6px; }
+    button { padding:7px 9px; font-size:13px; }
+    .hint { display:none; }
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="panel">
+  <div class="title"><span>City Intersection</span><span id="clock">06:00</span></div>
+  <div class="row">
+    <label>Traffic density <span id="densVal">55%</span></label>
+    <input type="range" id="density" min="0" max="100" value="55">
+  </div>
+  <div class="row">
+    <div class="btns" id="speedBtns">
+      <button data-s="0.5">0.5x</button>
+      <button data-s="1" class="on">1x</button>
+      <button data-s="2">2x</button>
+      <button data-s="4">4x</button>
+    </div>
+    <button id="pauseBtn">Pause</button>
+    <button id="emergencyBtn">Emergency</button>
+  </div>
+  <div class="row stats">
+    <span>Passed <b id="stPassed">0</b></span>
+    <span>Avg wait <b id="stWait">0.0s</b></span>
+  </div>
+  <div class="row queues">
+    <span>Queue N <b id="q0">0</b></span>
+    <span>E <b id="q1">0</b></span>
+    <span>S <b id="q2">0</b></span>
+    <span>W <b id="q3">0</b></span>
+  </div>
+  <div class="row"><span id="phaseLabel">NS Green</span></div>
+  <div class="hint">Space = pause, E = emergency vehicle</div>
+</div>
+<script>
+'use strict';
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+const ROAD_HALF = 7, SIDEWALK_W = 3, STOP_D = 11.5, CROSS_W = 3;
+const SPAWN_D = 130, CAR_LEN = 4.4, CAR_W = 1.9, PULL_DIST = 2.0;
+const T1 = 14, T2 = 17, T3 = 23, T4 = 25, T5 = 39, T6 = 42, T7 = 48, TC = 50;
+const sStop = SPAWN_D - STOP_D;
+const FWD = [[0,1],[-1,0],[0,-1],[1,0]];
+const CAR_COLORS = ['#c0392b','#2980b9','#f39c12','#27ae60','#8e44ad','#d35400',
+  '#16a085','#7f8c8d','#ecf0f1','#f1c40f','#34495e','#e67e22','#1abc9c','#9b59b6'];
+const PED_COLORS = ['#e74c3c','#3498db','#f1c40f','#2ecc71','#e67e22','#9b59b6','#1abc9c','#fd79a8'];
+
+let W = 0, H = 0, scale = 1, VIEW = 115;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  VIEW = Math.min(W, H) < 500 ? 78 : 115;
+  scale = Math.min(W, H) / (2 * VIEW);
+}
+window.addEventListener('resize', resize);
+resize();
+
+let cars = [], peds = [], emergency = null;
+let simTime = 0, ct = 0, dayT = 0.32;
+let density = 0.55, speed = 1, paused = false;
+let passedCount = 0, totalWait = 0;
+const spawnT = [1,2,0.5,1.5];
+const pedT = [1,2,3,1.5];
+let emCooldown = 0, frame = 0;
+
+function srand(seed) { return function() { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; }; }
+
+const buildings = [];
+(function() {
+  const rnd = srand(12345);
+  for (let q = 0; q < 4; q++) {
+    const sx = (q === 1 || q === 2) ? -1 : 1;
+    const sy = (q < 2) ? -1 : 1;
+    for (let i = 0; i < 3; i++) {
+      const bx = sx * (15 + rnd() * 45), by = sy * (15 + rnd() * 45);
+      const bw = 9 + rnd() * 10, bh = 9 + rnd() * 10;
+      const hue = 210 + rnd() * 40, li = 18 + rnd() * 14;
+      buildings.push({ x: bx, y: by, w: bw, h: bh,
+        c: 'hsl(' + hue + ',18%,' + li + '%)', roof: 'hsl(' + hue + ',22%,' + (li + 9) + '%)' });
+    }
+  }
+})();
+
+const trees = [];
+(function() {
+  const rnd = srand(777);
+  for (let i = 0; i < 8; i++) {
+    const cx = (rnd() < 0.5 ? -1 : 1) * (11.5 + rnd() * 30);
+    const cy = (rnd() < 0.5 ? -1 : 1) * (11.5 + rnd() * 30);
+    if (Math.abs(cx) < 13 && Math.abs(cy) < 13) continue;
+    trees.push({ x: cx, y: cy, r: 1.1 + rnd() * 0.9 });
+  }
+})();
+
+function sampleLine(a, b, n) {
+  const pts = [];
+  for (let i = 0; i <= n; i++) {
+    const t = i / n;
+    pts.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+  }
+  return pts;
+}
+function sampleBezier(p0, p1, p2, n) {
+  const pts = [];
+  for (let i = 0; i <= n; i++) {
+    const t = i / n, u = 1 - t;
+    pts.push([u*u*p0[0] + 2*u*t*p1[0] + t*t*p2[0],
+               u*u*p0[1] + 2*u*t*p1[1] + t*t*p2[1]]);
+  }
+  return pts;
+}
+function buildPath(approach, lane, turn) {
+  const f = FWD[approach], r = [-f[1], f[0]];
+  const lOff = lane === 0 ? 5.25 : 1.75;
+  const D1 = ROAD_HALF + 3.5;
+  const entry = [f[0]*(-SPAWN_D) + r[0]*lOff, f[1]*(-SPAWN_D) + r[1]*lOff];
+  let pts;
+  if (turn === 'straight') {
+    const ex = [f[0]*SPAWN_D + r[0]*lOff, f[1]*SPAWN_D + r[1]*lOff];
+    pts = sampleLine(entry, ex, 30);
+  } else if (turn === 'right') {
+    const fe = r, re = [-fe[1], fe[0]];
+    const A = [f[0]*(-D1) + r[0]*lOff, f[1]*(-D1) + r[1]*lOff];
+    const C = [f[0]*(-1.75) + r[0]*lOff, f[1]*(-1.75) + r[1]*lOff];
+    const E = [fe[0]*D1 + re[0]*1.75, fe[1]*D1 + re[1]*1.75];
+    const ex = [fe[0]*SPAWN_D + re[0]*1.75, fe[1]*SPAWN_D + re[1]*1.75];
+    pts = sampleLine(entry, A, 10).concat(sampleBezier(A, C, E, 44).slice(1),
+      sampleLine(E, ex, 10).slice(1));
+  } else {
+    const fe = [-r[0], -r[1]], re = [-fe[1], fe[0]];
+    const A = [f[0]*(-D1) + r[0]*lOff, f[1]*(-D1) + r[1]*lOff];
+    const C = [f[0]*1.75 + r[0]*lOff, f[1]*1.75 + r[1]*lOff];
+    const E = [fe[0]*D1 + re[0]*1.75, fe[1]*D1 + re[1]*1.75];
+    const ex = [fe[0]*SPAWN_D + re[0]*1.75, fe[1]*SPAWN_D + re[1]*1.75];
+    pts = sampleLine(entry, A, 10).concat(sampleBezier(A, C, E, 60).slice(1),
+      sampleLine(E, ex, 10).slice(1));
+  }
+  const cum = [0];
+  for (let i = 1; i < pts.length; i++)
+    cum.push(cum[i-1] + Math.hypot(pts[i][0]-pts[i-1][0], pts[i][1]-pts[i-1][1]));
+  return { pts: pts, cum: cum, len: cum[cum.length-1] };
+}
+function posAt(path, s) {
+  const pts = path.pts, cum = path.cum, n = cum.length;
+  s = Math.max(0, Math.min(s, path.len));
+  let lo = 0, hi = n - 1;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (cum[mid] < s) lo = mid + 1; else hi = mid; }
+  const i = Math.max(1, lo);
+  const s0 = cum[i-1], s1 = cum[i];
+  const t = s1 > s0 ? (s - s0) / (s1 - s0) : 0;
+  const p0 = pts[i-1], p1 = pts[i];
+  return { x: p0[0] + (p1[0]-p0[0])*t, y: p0[1] + (p1[1]-p0[1])*t, dx: p1[0]-p0[0], dy: p1[1]-p0[1] };
+}
+
+function exitCross(car) { return car.turn === 'right' ? (car.approach + 3) % 4 : (car.approach + 1) % 4; }
+function conflictPoint(car) {
+  const f = FWD[car.approach], r = [-f[1], f[0]];
+  let fe, re;
+  if (car.turn === 'right') { fe = r; re = [-fe[1], fe[0]]; }
+  else { fe = [-r[0], -r[1]]; re = [-fe[1], fe[0]]; }
+  return [fe[0] * 9.7 + re[0] * 1.75, fe[1] * 9.7 + re[1] * 1.75];
+}
+function pedNearConflict(car) {
+  const c = exitCross(car);
+  const cp = conflictPoint(car);
+  for (let i = 0; i < peds.length; i++) {
+    const p = peds[i];
+    if (p.cross !== c || p.state !== 'walk') continue;
+    const d = (c % 2 === 0) ? Math.abs(p.x - cp[0]) : Math.abs(p.y - cp[1]);
+    if (d < 5) return true;
+  }
+  return false;
+}
+function rightOnRedOK(car) {
+  if (pedNearConflict(car)) return false;
+  for (let i = 0; i < cars.length; i++) {
+    const o = cars[i];
+    if (o.isEmergency) continue;
+    if (Math.abs(o.x) < ROAD_HALF + 1.5 && Math.abs(o.y) < ROAD_HALF + 1.5) return false;
+  }
+  return true;
+}
+function canPass(car) {
+  const ns = car.approach % 2 === 0;
+  const green = ns ? ct < T1 : (ct >= T4 && ct < T5);
+  const yellow = ns ? (ct >= T1 && ct < T2) : (ct >= T5 && ct < T6);
+  const left = ns ? (ct >= T2 && ct < T3) : (ct >= T6 && ct < T7);
+  const distStop = sStop - car.s;
+  const proceed = yellow && distStop < 9;
+  if (car.turn === 'left') return left;
+  if (car.turn === 'straight') return green || proceed;
+  if (green || proceed) return true;
+  return rightOnRedOK(car);
+}
+function pedWalkNow(c) { return (c % 2 === 0) ? (ct >= T4 && ct < T5) : ct < T1; }
+
+function trySpawn(a) {
+  if (cars.length >= 150) return false;
+  const r = Math.random();
+  const turn = r < 0.55 ? 'straight' : (r < 0.75 ? 'left' : 'right');
+  const lane = turn === 'left' ? 1 : (turn === 'right' ? 0 : (Math.random() < 0.5 ? 0 : 1));
+  for (let i = 0; i < cars.length; i++) {
+    const o = cars[i];
+    if (o.approach === a && o.lane === lane && o.s < 16) return false;
+  }
+  const car = {
+    approach: a, lane: lane, turn: turn, path: buildPath(a, lane, turn),
+    s: 0, v: 0, cruise: 8.5 + Math.random() * 3.5, wait: 0,
+    color: CAR_COLORS[(Math.random() * CAR_COLORS.length) | 0],
+    isEmergency: false, pull: 0, x: 0, y: 0, dx: 1, dy: 0, braking: false, onRed: false
+  };
+  const p = posAt(car.path, 0);
+  car.x = p.x; car.y = p.y; car.dx = p.dx; car.dy = p.dy;
+  cars.push(car);
+  return true;
+}
+function spawnEmergency() {
+  if (emergency || emCooldown > 0) return;
+  const order = [0, 1, 2, 3];
+  for (let i = 3; i > 0; i--) {
+    const j = (Math.random() * (i + 1)) | 0;
+    const t = order[i]; order[i] = order[j]; order[j] = t;
+  }
+  let bestA = -1, bestLane = 0, bestClear = -1;
+  for (const a of order) {
+    for (const lane of [0, 1]) {
+      let clear = 1e9;
+      for (let i = 0; i < cars.length; i++) {
+        const o = cars[i];
+        if (o.approach === a && o.lane === lane && o.s < clear) clear = o.s;
+      }
+      if (clear > bestClear) { bestClear = clear; bestA = a; bestLane = lane; }
+    }
+  }
+  if (bestA < 0) return;
+  emergency = {
+    approach: bestA, lane: bestLane, turn: 'straight', path: buildPath(bestA, bestLane, 'straight'),
+    s: 0, v: 6, cruise: 15, wait: 0, color: '#f5f6fa',
+    isEmergency: true, pull: 0, x: 0, y: 0, dx: 1, dy: 0, braking: false, onRed: false
+  };
+  const p = posAt(emergency.path, 0);
+  emergency.x = p.x; emergency.y = p.y; emergency.dx = p.dx; emergency.dy = p.dy;
+  cars.push(emergency);
+  document.getElementById('emergencyBtn').disabled = true;
+  document.getElementById('emergencyBtn').textContent = 'Emergency active';
+}
+function spawnPed(c) {
+  if (peds.length > 18) return;
+  const speed = 1.4 + Math.random() * 0.4;
+  const dur = 15 / speed;
+  const winEnd = (c % 2 === 0) ? T6 : T2;
+  const inWin = (c % 2 === 0) ? (ct >= T4 && ct < T6) : ct < T2;
+  if (!inWin || winEnd - ct < dur + 0.5) return;
+  let onCross = 0;
+  for (let i = 0; i < peds.length; i++)
+    if (peds[i].cross === c && peds[i].state === 'walk') onCross++;
+  if (onCross >= 3) return;
+  const dir = Math.random() < 0.5 ? 1 : -1;
+  const side = Math.random() < 0.5 ? 1 : -1;
+  let x, y, dx, dy;
+  if (c === 0) { x = -7.5 * dir; y = -9.7 + side * 0.7; dx = dir; dy = 0; }
+  else if (c === 2) { x = -7.5 * dir; y = 9.7 + side * 0.7; dx = dir; dy = 0; }
+  else if (c === 1) { x = 9.7 + side * 0.7; y = -7.5 * dir; dx = 0; dy = dir; }
+  else { x = -9.7 + side * 0.7; y = -7.5 * dir; dx = 0; dy = dir; }
+  peds.push({ cross: c, x: x, y: y, dx: dx, dy: dy, len: 15, d: 0,
+    speed: speed, state: 'wait',
+    color: PED_COLORS[(Math.random() * PED_COLORS.length) | 0] });
+}
+
+function updateCar(car, dt) {
+  const pos = posAt(car.path, car.s);
+  const dl = Math.hypot(pos.dx, pos.dy) || 1;
+  const dir = [pos.dx / dl, pos.dy / dl];
+  const rgt = [-dir[1], dir[0]];
+  car.x = pos.x - dir[0] * CAR_LEN / 2 + rgt[0] * car.pull * PULL_DIST;
+  car.y = pos.y - dir[1] * CAR_LEN / 2 + rgt[1] * car.pull * PULL_DIST;
+  car.dx = dir[0]; car.dy = dir[1];
+
+  const entered = car.s - CAR_LEN > sStop;
+  let vTarget = car.cruise;
+
+  if (!car.isEmergency && !entered) {
+    const distStop = sStop - car.s;
+    if (!canPass(car)) {
+      if (distStop < 0.4) vTarget = 0;
+      else vTarget = Math.min(vTarget, Math.sqrt(2 * 3.2 * Math.max(0, distStop - 0.3)));
+    }
+    if (car.turn === 'right' && pedNearConflict(car)) {
+      if (distStop < 0.4) vTarget = 0;
+      else vTarget = Math.min(vTarget, Math.sqrt(2 * 3.2 * Math.max(0, distStop - 0.3)));
+    }
+    if (car.turn === 'right' && car.onRed && car.s > sStop && car.s < sStop + 34)
+      vTarget = Math.min(vTarget, 5);
+    if (car.turn === 'left' && car.s > sStop && car.s < sStop + 40 && pedNearConflict(car))
+      vTarget = 0;
+  }
+
+  let bestGap = Infinity;
+  for (let i = 0; i < cars.length; i++) {
+    const o = cars[i];
+    if (o === car) continue;
+    if (car.isEmergency && o.pull > 0.5) continue;
+    const ddx = o.x - car.x, ddy = o.y - car.y;
+    const lon = ddx * dir[0] + ddy * dir[1];
+    if (lon <= 0.5 || lon > 18) continue;
+    const lat = Math.abs(ddx * rgt[0] + ddy * rgt[1]);
+    const latThresh = car.isEmergency ? 4.2 : 2.1;
+    if (lat > latThresh) continue;
+    let gap = lon - CAR_LEN - 0.8;
+    if (car.isEmergency) gap -= Math.max(0, lat - 1.8) * 3;
+    if (gap < bestGap) bestGap = gap;
+  }
+  if (car.isEmergency) {
+    for (let i = 0; i < cars.length; i++) {
+      const o = cars[i];
+      if (o === car || o.pull > 0.5) continue;
+      if (Math.abs(o.x) > 10 || Math.abs(o.y) > 10) continue;
+      const ddx = o.x - car.x, ddy = o.y - car.y;
+      const lon = ddx * dir[0] + ddy * dir[1];
+      if (lon <= 0.5 || lon > 14) continue;
+      const lat = Math.abs(ddx * rgt[0] + ddy * rgt[1]);
+      if (lat > 5) continue;
+      const gap = lon - CAR_LEN - 1.0 - Math.max(0, lat - 2) * 3;
+      if (gap < bestGap) bestGap = gap;
+    }
+  }
+  for (let i = 0; i < peds.length; i++) {
+    const p = peds[i];
+    if (p.state !== 'walk') continue;
+    const ddx = p.x - car.x, ddy = p.y - car.y;
+    const lon = ddx * dir[0] + ddy * dir[1];
+    if (lon <= 0.5 || lon > 11) continue;
+    const lat = Math.abs(ddx * rgt[0] + ddy * rgt[1]);
+    if (lat > 1.7) continue;
+    if (lon < 5) vTarget = 0;
+    else vTarget = Math.min(vTarget, Math.sqrt(2 * 4 * Math.max(0, lon - 4)));
+  }
+
+  if (bestGap < 0.6) vTarget = 0;
+  else if (bestGap < 20) vTarget = Math.min(vTarget, Math.sqrt(2 * 4.2 * Math.max(0, bestGap - 0.5)));
+
+  let pullTarget = 0;
+  if (emergency && !car.isEmergency && car.approach === emergency.approach && car.lane === emergency.lane) {
+    const gap = car.s - emergency.s;
+    if (gap > -5 && gap < 45) {
+      if (car.s > sStop + CAR_LEN) pullTarget = 0;
+      else {
+        pullTarget = 1;
+        if (gap < 20) vTarget = Math.min(vTarget, 2.5);
+        if (gap < 12) vTarget = 0;
+      }
+    }
+  }
+  if (emergency && !car.isEmergency && car.approach === emergency.approach &&
+      car.lane !== emergency.lane && car.s < sStop && car.s > emergency.s - 10) {
+    pullTarget = 1;
+  }
+  car.pull += (pullTarget - car.pull) * Math.min(1, 3 * dt);
+
+  if (car.v < vTarget) car.v = Math.min(vTarget, car.v + (car.isEmergency ? 3.2 : 2.2) * dt);
+  else car.v = Math.max(vTarget, car.v - (car.isEmergency ? 7 : 5) * dt);
+  car.braking = car.v > vTarget + 0.4;
+  car.s += car.v * dt;
+  if (car.v < 0.3) car.wait += dt;
+
+  if (!car.isEmergency && !entered && !canPass(car) && car.turn === 'right' && car.s > sStop - 1)
+    car.onRed = true;
+  if (car.turn !== 'right' || canPass(car)) car.onRed = false;
+}
+
+function step(dt) {
+  simTime += dt;
+  ct = (ct + dt) % TC;
+  dayT = (simTime / 120) % 1;
+  if (emCooldown > 0) emCooldown -= dt;
+
+  const interval = 8 - density * 5.5;
+  for (let a = 0; a < 4; a++) {
+    spawnT[a] -= dt;
+    if (spawnT[a] <= 0) {
+      if (trySpawn(a)) spawnT[a] = interval * (0.7 + Math.random() * 0.6);
+      else spawnT[a] = 0.4;
+    }
+  }
+  const pInt = 6 - density * 4;
+  for (let c = 0; c < 4; c++) {
+    pedT[c] -= dt;
+    if (pedT[c] <= 0) {
+      spawnPed(c);
+      pedT[c] = pInt * (0.6 + Math.random() * 0.8);
+    }
+  }
+
+  for (let i = cars.length - 1; i >= 0; i--) {
+    const car = cars[i];
+    updateCar(car, dt);
+    if (car.s > car.path.len - 3) {
+      if (car.isEmergency) {
+        emergency = null;
+        emCooldown = 6;
+        document.getElementById('emergencyBtn').disabled = false;
+        document.getElementById('emergencyBtn').textContent = 'Emergency';
+      } else {
+        passedCount++;
+        totalWait += car.wait;
+      }
+      cars.splice(i, 1);
+    }
+  }
+  for (let i = peds.length - 1; i >= 0; i--) {
+    const p = peds[i];
+    if (p.state === 'wait') {
+      if (pedWalkNow(p.cross)) p.state = 'walk';
+    } else {
+      p.d += p.speed * dt;
+      p.x += p.dx * p.speed * dt;
+      p.y += p.dy * p.speed * dt;
+      if (p.d >= p.len) peds.splice(i, 1);
+    }
+  }
+}
+
+function w2s(x, y) { return [W / 2 + x * scale, H / 2 + y * scale]; }
+
+function draw() {
+  const sun = Math.sin(2 * Math.PI * dayT);
+  const daylight = Math.max(0, Math.min(1, (sun + 0.08) / 0.28));
+  const night = 1 - daylight;
+
+  ctx.fillStyle = '#567d46';
+  ctx.fillRect(0, 0, W, H);
+
+  const SW = ROAD_HALF + SIDEWALK_W;
+  let p0 = w2s(-SW, -SW), p1 = w2s(SW, SW);
+  ctx.fillStyle = '#a3a6ab';
+  ctx.fillRect(p0[0], p0[1], p1[0] - p0[0], p1[1] - p0[1]);
+
+  for (let i = 0; i < buildings.length; i++) {
+    const b = buildings[i];
+    const bp = w2s(b.x - b.w / 2, b.y - b.h / 2);
+    ctx.fillStyle = b.c;
+    ctx.fillRect(bp[0], bp[1], b.w * scale, b.h * scale);
+    ctx.fillStyle = b.roof;
+    ctx.fillRect(bp[0] + 1.5, bp[1] + 1.5, b.w * scale - 3, b.h * scale - 3);
+  }
+  for (let i = 0; i < trees.length; i++) {
+    const t = trees[i];
+    const tp = w2s(t.x, t.y);
+    ctx.fillStyle = '#2e5d33';
+    ctx.beginPath(); ctx.arc(tp[0], tp[1], t.r * scale, 0, 7); ctx.fill();
+    ctx.fillStyle = '#3f7a44';
+    ctx.beginPath(); ctx.arc(tp[0] - 1, tp[1] - 1, t.r * 0.65 * scale, 0, 7); ctx.fill();
+  }
+
+  ctx.fillStyle = '#43484f';
+  let v0 = w2s(-ROAD_HALF, -VIEW), v1 = w2s(ROAD_HALF, VIEW);
+  ctx.fillRect(v0[0], v0[1], v1[0] - v0[0], v1[1] - v0[1]);
+  let h0 = w2s(-VIEW, -ROAD_HALF), h1 = w2s(VIEW, ROAD_HALF);
+  ctx.fillRect(h0[0], h0[1], h1[0] - h0[0], h1[1] - h0[1]);
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+  ctx.lineWidth = Math.max(1, 0.18 * scale);
+  ctx.beginPath();
+  let e1 = w2s(-ROAD_HALF, -VIEW), e2 = w2s(-ROAD_HALF, -ROAD_HALF - 0.4);
+  ctx.moveTo(e1[0], e1[1]); ctx.lineTo(e2[0], e2[1]);
+  e1 = w2s(-ROAD_HALF, ROAD_HALF + 0.4); e2 = w2s(-ROAD_HALF, VIEW);
+  ctx.moveTo(e1[0], e1[1]); ctx.lineTo(e2[0], e2[1]);
+  e1 = w2s(ROAD_HALF, -VIEW); e2 = w2s(ROAD_HALF, -ROAD_HALF - 0.4);
+  ctx.moveTo(e1[0], e1[1]); ctx.lineTo(e2[0], e2[1]);
+  e1 = w2s(ROAD_HALF, ROAD_HALF + 0.4); e2 = w2s(ROAD_HALF, VIEW);
+  ctx.moveTo(e1[0], e1[1]); ctx.lineTo(e2[0], e2[1]);
+  e1 = w2s(-VIEW, -ROAD_HALF); e2 = w2s(-ROAD_HALF - 0.4, -ROAD_HALF);
+  ctx.moveTo(e1[0], e1[1]); ctx.lineTo(e2[0], e2[1]);
+  e1 = w2s(ROAD_HALF + 0.4, -ROAD_HALF); e2 = w2s(VIEW, -ROAD_HALF);
+  ctx.moveTo(e1[0], e1[1]); ctx.lineTo(e2[0], e2[1]);
+  e1 = w2s(-VIEW, ROAD_HALF); e2 = w2s(-ROAD_HALF - 0.4, ROAD_HALF);
+  ctx.moveTo(e1[0], e1[1]); ctx.lineTo(e2[0], e2[1]);
+  e1 = w2s(ROAD_HALF + 0.4, ROAD_HALF); e2 = w2s(VIEW, ROAD_HALF);
+  ctx.moveTo(e1[0], e1[1]); ctx.lineTo(e2[0], e2[1]);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#e8c33a';
+  ctx.lineWidth = Math.max(1, 0.16 * scale);
+  ctx.beginPath();
+  const cl = [[-0.22, 0], [0.22, 0]];
+  for (let i = 0; i < 2; i++) {
+    const off = cl[i][0];
+    let a = w2s(off, -VIEW), b = w2s(off, -ROAD_HALF - 0.4);
+    ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]);
+    a = w2s(off, ROAD_HALF + 0.4); b = w2s(off, VIEW);
+    ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]);
+    a = w2s(-VIEW, off); b = w2s(-ROAD_HALF - 0.4, off);
+    ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]);
+    a = w2s(ROAD_HALF + 0.4, off); b = w2s(VIEW, off);
+    ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]);
+  }
+  ctx.stroke();
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+  ctx.lineWidth = Math.max(1, 0.14 * scale);
+  ctx.setLineDash([3 * scale, 3 * scale]);
+  ctx.beginPath();
+  const dl = [[-3.5, 0], [3.5, 0]];
+  for (let i = 0; i < 2; i++) {
+    const off = dl[i][0];
+    let a = w2s(off, -VIEW), b = w2s(off, -ROAD_HALF - 0.4);
+    ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]);
+    a = w2s(off, ROAD_HALF + 0.4); b = w2s(off, VIEW);
+    ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]);
+    a = w2s(-VIEW, off); b = w2s(-ROAD_HALF - 0.4, off);
+    ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]);
+    a = w2s(ROAD_HALF + 0.4, off); b = w2s(VIEW, off);
+    ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]);
+  }
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  const cw = [
+    { x0: -7, x1: -0.6, y: -STOP_D, horiz: true },
+    { x0: 0.6, x1: 7, y: STOP_D, horiz: true },
+    { y0: -7, y1: -0.6, x: STOP_D, horiz: false },
+    { y0: 0.6, y1: 7, x: -STOP_D, horiz: false }
+  ];
+  for (let i = 0; i < 4; i++) {
+    const s = cw[i];
+    if (s.horiz) {
+      const a = w2s(s.x0, s.y), b = w2s(s.x1, s.y);
+      ctx.fillRect(a[0], a[1] - 0.25 * scale, b[0] - a[0], 0.5 * scale);
+    } else {
+      const a = w2s(s.x, s.y0), b = w2s(s.x, s.y1);
+      ctx.fillRect(a[0] - 0.25 * scale, a[1], 0.5 * scale, b[1] - a[1]);
+    }
+  }
+
+  ctx.fillStyle = 'rgba(255,255,255,0.7)';
+  const zc = [
+    { c0: -7, c1: 7, fixed: -9.7, along: true },
+    { c0: -7, c1: 7, fixed: 9.7, along: true },
+    { c0: -7, c1: 7, fixed: 9.7, along: false },
+    { c0: -7, c1: 7, fixed: -9.7, along: false }
+  ];
+  for (let i = 0; i < 4; i++) {
+    const z = zc[i];
+    for (let c = z.c0 + 0.4; c < z.c1 - 0.4; c += 1.35) {
+      if (z.along) {
+        const a = w2s(c - 0.35, z.fixed - CROSS_W / 2), b = w2s(c + 0.35, z.fixed + CROSS_W / 2);
+        ctx.fillRect(a[0], a[1], b[0] - a[0], b[1] - a[1]);
+      } else {
+        const a = w2s(z.fixed - CROSS_W / 2, c - 0.35), b = w2s(z.fixed + CROSS_W / 2, c + 0.35);
+        ctx.fillRect(a[0], a[1], b[0] - a[0], b[1] - a[1]);
+      }
+    }
+  }
+
+  for (let i = 0; i < 4; i++) {
+    const f = FWD[i], r = [-f[1], f[0]];
+    const sp = w2s(f[0] * -12.6 + r[0] * 8.8, f[1] * -12.6 + r[1] * 8.8);
+    ctx.fillStyle = '#2c313a';
+    ctx.beginPath(); ctx.arc(sp[0], sp[1], 0.4 * scale, 0, 7); ctx.fill();
+    const ns = i % 2 === 0;
+    const green = ns ? ct < T1 : (ct >= T4 && ct < T5);
+    const yellow = ns ? (ct >= T1 && ct < T2) : (ct >= T5 && ct < T6);
+    const left = ns ? (ct >= T2 && ct < T3) : (ct >= T6 && ct < T7);
+    const lights = [
+      { on: !green && !yellow && !left, c: '#ff4d4d' },
+      { on: yellow, c: '#ffc107' },
+      { on: green, c: '#2ee66b' }
+    ];
+    for (let li = 0; li < 3; li++) {
+      const lp = w2s(f[0] * (-12.6 + (li - 1) * 0.9) + r[0] * 8.8,
+                      f[1] * (-12.6 + (li - 1) * 0.9) + r[1] * 8.8);
+      ctx.fillStyle = '#161a22';
+      ctx.beginPath(); ctx.arc(lp[0], lp[1], 0.42 * scale, 0, 7); ctx.fill();
+      if (lights[li].on) {
+        ctx.fillStyle = lights[li].c;
+        ctx.beginPath(); ctx.arc(lp[0], lp[1], 0.3 * scale, 0, 7); ctx.fill();
+      }
+    }
+    const ap = w2s(f[0] * -12.6 + r[0] * 6.6, f[1] * -12.6 + r[1] * 6.6);
+    ctx.fillStyle = '#161a22';
+    ctx.beginPath(); ctx.arc(ap[0], ap[1], 0.5 * scale, 0, 7); ctx.fill();
+    if (left) {
+      ctx.fillStyle = '#2ee66b';
+      const ang = Math.atan2(f[1], -f[0]);
+      ctx.save();
+      ctx.translate(ap[0], ap[1]);
+      ctx.rotate(ang);
+      ctx.beginPath();
+      ctx.moveTo(0, -0.32 * scale);
+      ctx.lineTo(0.24 * scale, 0.1 * scale);
+      ctx.lineTo(0.08 * scale, 0.1 * scale);
+      ctx.lineTo(0.08 * scale, 0.3 * scale);
+      ctx.lineTo(-0.08 * scale, 0.3 * scale);
+      ctx.lineTo(-0.08 * scale, 0.1 * scale);
+      ctx.lineTo(-0.24 * scale, 0.1 * scale);
+      ctx.closePath(); ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  for (let c = 0; c < 4; c++) {
+    const walk = pedWalkNow(c);
+    const flash = (c % 2 === 0) ? (ct >= T5 && ct < T6) : (ct >= T1 && ct < T2);
+    const col = walk ? '#ffffff' : (flash && Math.floor(simTime * 2.5) % 2 === 0 ? '#ff9f1a' : '#5a3a20');
+    const ends = [
+      [[-8.6, -9.7], [8.6, -9.7]],
+      [[9.7, -8.6], [9.7, 8.6]],
+      [[-8.6, 9.7], [8.6, 9.7]],
+      [[-9.7, -8.6], [-9.7, 8.6]]
+    ][c];
+    for (let e = 0; e < 2; e++) {
+      const ep = w2s(ends[e][0], ends[e][1]);
+      ctx.fillStyle = '#161a22';
+      ctx.fillRect(ep[0] - 0.4 * scale, ep[1] - 0.4 * scale, 0.8 * scale, 0.8 * scale);
+      ctx.fillStyle = col;
+      ctx.fillRect(ep[0] - 0.22 * scale, ep[1] - 0.22 * scale, 0.44 * scale, 0.44 * scale);
+    }
+  }
+
+  for (let i = 0; i < peds.length; i++) {
+    const p = peds[i];
+    const pp = w2s(p.x, p.y);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(pp[0], pp[1], 0.34 * scale, 0, 7); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.beginPath(); ctx.arc(pp[0], pp[1], 0.14 * scale, 0, 7); ctx.fill();
+  }
+
+  for (let i = 0; i < cars.length; i++) {
+    const car = cars[i];
+    const cp = w2s(car.x, car.y);
+    const ang = Math.atan2(car.dy, car.dx);
+    ctx.save();
+    ctx.translate(cp[0], cp[1]);
+    ctx.rotate(ang);
+    const L = CAR_LEN * scale, Wd = CAR_W * scale;
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    roundRect(-L / 2 + 1, -Wd / 2 + 1.5, L, Wd, 0.5 * scale);
+    ctx.fill();
+    ctx.fillStyle = car.color;
+    roundRect(-L / 2, -Wd / 2, L, Wd, 0.5 * scale);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(20,28,40,0.85)';
+    roundRect(L * 0.08, -Wd / 2 + 0.25 * scale, L * 0.22, Wd - 0.5 * scale, 0.2 * scale);
+    ctx.fill();
+    roundRect(-L * 0.32, -Wd / 2 + 0.3 * scale, L * 0.16, Wd - 0.6 * scale, 0.2 * scale);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.25)';
+    roundRect(L * 0.34, -Wd / 2 + 0.2 * scale, L * 0.1, Wd - 0.4 * scale, 0.15 * scale);
+    ctx.fill();
+    if (car.braking) {
+      ctx.fillStyle = 'rgba(255,40,40,0.95)';
+      ctx.beginPath(); ctx.arc(-L / 2 + 0.15 * scale, -Wd / 2 + 0.25 * scale, 0.16 * scale, 0, 7); ctx.fill();
+      ctx.beginPath(); ctx.arc(-L / 2 + 0.15 * scale, Wd / 2 - 0.25 * scale, 0.16 * scale, 0, 7); ctx.fill();
+    }
+    if (car.isEmergency) {
+      const ph = Math.floor(simTime * 6) % 2;
+      ctx.fillStyle = ph ? '#ff3030' : '#3060ff';
+      roundRect(-0.5 * scale, -Wd / 2 + 0.15 * scale, 1.0 * scale, 0.35 * scale, 0.1 * scale);
+      ctx.fill();
+      ctx.fillStyle = ph ? '#3060ff' : '#ff3030';
+      roundRect(-0.5 * scale, Wd / 2 - 0.5 * scale, 1.0 * scale, 0.35 * scale, 0.1 * scale);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  if (night > 0.03) {
+    ctx.fillStyle = 'rgba(8,12,32,' + (night * 0.52) + ')';
+    ctx.fillRect(0, 0, W, H);
+    ctx.globalCompositeOperation = 'lighter';
+    const poles = [[-10.8, -10.8], [10.8, -10.8], [-10.8, 10.8], [10.8, 10.8]];
+    for (let i = 0; i < 4; i++) {
+      const pp = w2s(poles[i][0], poles[i][1]);
+      const g = ctx.createRadialGradient(pp[0], pp[1], 0, pp[0], pp[1], 20 * scale);
+      g.addColorStop(0, 'rgba(255,214,140,' + (0.22 * night) + ')');
+      g.addColorStop(1, 'rgba(255,214,140,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(pp[0], pp[1], 20 * scale, 0, 7); ctx.fill();
+    }
+    for (let i = 0; i < cars.length; i++) {
+      const car = cars[i];
+      const cp = w2s(car.x, car.y);
+      const ang = Math.atan2(car.dy, car.dx);
+      const fx = cp[0] + Math.cos(ang) * CAR_LEN / 2 * scale;
+      const fy = cp[1] + Math.sin(ang) * CAR_LEN / 2 * scale;
+      for (let s = -1; s <= 1; s += 2) {
+        const ox = Math.cos(ang + Math.PI / 2) * s * CAR_W / 2 * scale;
+        const oy = Math.sin(ang + Math.PI / 2) * s * CAR_W / 2 * scale;
+        const g = ctx.createRadialGradient(fx + ox, fy + oy, 0, fx + ox, fy + oy, 13 * scale);
+        g.addColorStop(0, 'rgba(255,244,190,' + (0.16 * night) + ')');
+        g.addColorStop(1, 'rgba(255,244,190,0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.moveTo(fx + ox, fy + oy);
+        ctx.arc(fx + ox, fy + oy, 13 * scale, ang - 0.28, ang + 0.28);
+        ctx.closePath(); ctx.fill();
+      }
+      if (car.braking) {
+        const bx = cp[0] - Math.cos(ang) * CAR_LEN / 2 * scale;
+        const by = cp[1] - Math.sin(ang) * CAR_LEN / 2 * scale;
+        for (let s = -1; s <= 1; s += 2) {
+          const ox = Math.cos(ang + Math.PI / 2) * s * CAR_W / 2 * scale;
+          const oy = Math.sin(ang + Math.PI / 2) * s * CAR_W / 2 * scale;
+          const g = ctx.createRadialGradient(bx + ox, by + oy, 0, bx + ox, by + oy, 2.5 * scale);
+          g.addColorStop(0, 'rgba(255,30,30,' + (0.5 * night) + ')');
+          g.addColorStop(1, 'rgba(255,30,30,0)');
+          ctx.fillStyle = g;
+          ctx.beginPath(); ctx.arc(bx + ox, by + oy, 2.5 * scale, 0, 7); ctx.fill();
+        }
+      }
+      if (car.isEmergency) {
+        const ph = Math.floor(simTime * 6) % 2;
+        const col = ph ? '255,40,40' : '50,90,255';
+        const g = ctx.createRadialGradient(cp[0], cp[1], 0, cp[0], cp[1], 9 * scale);
+        g.addColorStop(0, 'rgba(' + col + ',' + (0.4 * night) + ')');
+        g.addColorStop(1, 'rgba(' + col + ',0)');
+        ctx.fillStyle = g;
+        ctx.beginPath(); ctx.arc(cp[0], cp[1], 9 * scale, 0, 7); ctx.fill();
+      }
+    }
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  const poles = [[-10.8, -10.8], [10.8, -10.8], [-10.8, 10.8], [10.8, 10.8]];
+  for (let i = 0; i < 4; i++) {
+    const pp = w2s(poles[i][0], poles[i][1]);
+    ctx.fillStyle = '#22262e';
+    ctx.beginPath(); ctx.arc(pp[0], pp[1], 0.35 * scale, 0, 7); ctx.fill();
+    ctx.fillStyle = '#ffd68c';
+    ctx.beginPath(); ctx.arc(pp[0], pp[1], 0.18 * scale, 0, 7); ctx.fill();
+  }
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+const el = {};
+['clock','densVal','stPassed','stWait','q0','q1','q2','q3','phaseLabel','density','pauseBtn','emergencyBtn','speedBtns']
+  .forEach(id => el[id] = document.getElementById(id));
+
+el.density.addEventListener('input', () => {
+  density = el.density.value / 100;
+  el.densVal.textContent = el.density.value + '%';
+});
+el.speedBtns.addEventListener('click', e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  speed = parseFloat(b.dataset.s);
+  for (const x of el.speedBtns.querySelectorAll('button')) x.classList.toggle('on', x === b);
+});
+el.pauseBtn.addEventListener('click', togglePause);
+el.emergencyBtn.addEventListener('click', spawnEmergency);
+function togglePause() {
+  paused = !paused;
+  el.pauseBtn.textContent = paused ? 'Resume' : 'Pause';
+}
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); togglePause(); }
+  else if (e.key === 'e' || e.key === 'E') spawnEmergency();
+});
+
+function phaseName() {
+  if (ct < T1) return 'NS Green';
+  if (ct < T2) return 'NS Yellow';
+  if (ct < T3) return 'NS Left Turn';
+  if (ct < T4) return 'All Red';
+  if (ct < T5) return 'EW Green';
+  if (ct < T6) return 'EW Yellow';
+  if (ct < T7) return 'EW Left Turn';
+  return 'All Red';
+}
+
+function updatePanel() {
+  if (frame % 10 !== 0) return;
+  const hrs = (6 + dayT * 24) % 24;
+  const hh = Math.floor(hrs), mm = Math.floor((hrs - hh) * 60);
+  el.clock.textContent = (hh < 10 ? '0' : '') + hh + ':' + (mm < 10 ? '0' : '') + mm;
+  el.stPassed.textContent = passedCount;
+  el.stWait.textContent = (passedCount ? totalWait / passedCount : 0).toFixed(1) + 's';
+  const q = [0, 0, 0, 0];
+  for (let i = 0; i < cars.length; i++) {
+    const c = cars[i];
+    if (!c.isEmergency && c.v < 0.5 && c.s < sStop) q[c.approach]++;
+  }
+  el.q0.textContent = q[0]; el.q1.textContent = q[1];
+  el.q2.textContent = q[2]; el.q3.textContent = q[3];
+  el.phaseLabel.textContent = phaseName() + ' (' + Math.ceil(nextPhaseIn()) + 's)';
+}
+function nextPhaseIn() {
+  const bounds = [T1, T2, T3, T4, T5, T6, T7, TC];
+  for (let i = 0; i < bounds.length; i++) if (ct < bounds[i]) return bounds[i] - ct;
+  return 0;
+}
+
+let last = performance.now(), acc = 0;
+function frameLoop(now) {
+  requestAnimationFrame(frameLoop);
+  let dt = (now - last) / 1000;
+  last = now;
+  if (dt > 0.1) dt = 0.1;
+  if (!paused) {
+    acc += dt * speed;
+    const h = 1 / 60;
+    let n = 0;
+    while (acc >= h && n < 10) { step(h); acc -= h; n++; }
+    if (n === 10) acc = 0;
+  }
+  frame++;
+  draw();
+  updatePanel();
+}
+requestAnimationFrame(frameLoop);
+</script>
+</body>
+</html>
