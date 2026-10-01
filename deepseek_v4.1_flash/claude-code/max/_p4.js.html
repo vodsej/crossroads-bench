@@ -1,0 +1,580 @@
+
+/* ==================================================================== RENDER */
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d', { alpha: false });
+let dpr = 1, VW = 0, VH = 0;
+const V = { x: 0, y: 0, scale: 1, base: 1, min: .2, max: 8, user: false };
+const VIEW = 330;
+
+function resize() {
+  const w = Math.max(200, window.innerWidth), h = Math.max(200, window.innerHeight);
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+  cv.style.width = w + 'px'; cv.style.height = h + 'px';
+  VW = w; VH = h;
+  const fit = Math.min(w, h) / (2 * VIEW);
+  V.base = fit;
+  V.min = fit * .42; V.max = fit * 4.5;
+  V.scale = V.user ? clamp(V.scale, V.min, V.max) : fit;
+}
+window.addEventListener('resize', resize);
+
+/* ---- rounded-rect path helper ---- */
+function rr(g, x, y, w, h, r) {
+  r = Math.min(r, Math.abs(w) * .5, Math.abs(h) * .5);
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.lineTo(x + w - r, y); g.arcTo(x + w, y, x + w, y + r, r);
+  g.lineTo(x + w, y + h - r); g.arcTo(x + w, y + h, x + w - r, y + h, r);
+  g.lineTo(x + r, y + h); g.arcTo(x, y + h, x, y + h - r, r);
+  g.lineTo(x, y + r); g.arcTo(x, y, x + r, y, r);
+  g.closePath();
+}
+const rgb = (c, m, a) => 'rgba(' + clamp(c[0] * m, 0, 255).toFixed(0) + ',' +
+  clamp(c[1] * m, 0, 255).toFixed(0) + ',' + clamp(c[2] * m, 0, 255).toFixed(0) + ',' + (a === undefined ? 1 : a) + ')';
+
+/* ---------------------------------------------------- static city prerender */
+const ENV = 1250, PX = 1500, EK = PX / (2 * ENV);
+let env = null;
+
+function drawMarkings(g) {
+  /* the asphalt cross is drawn first; everything here is road paint */
+  g.save();
+  /* ---- median: double yellow down each street ---- */
+  g.strokeStyle = '#c8a52e'; g.lineWidth = 3.2;
+  for (const s of [-1, 1]) {
+    g.beginPath(); g.moveTo(s * 8, -ENV); g.lineTo(s * 8, ENV); g.stroke();
+    g.beginPath(); g.moveTo(-ENV, s * 8); g.lineTo(ENV, s * 8); g.stroke();
+  }
+  /* ---- edge (kerb-side) lines ---- */
+  g.strokeStyle = 'rgba(226,230,236,.62)'; g.lineWidth = 2.4;
+  for (const s of [-1, 1]) {
+    g.beginPath(); g.moveTo(s * 76, -ENV); g.lineTo(s * 76, ENV); g.stroke();
+    g.beginPath(); g.moveTo(-ENV, s * 76); g.lineTo(ENV, s * 76); g.stroke();
+  }
+  /* ---- dashed lane divider at |offset| = 44 ---- */
+  g.strokeStyle = 'rgba(232,236,242,.78)'; g.lineWidth = 3.0;
+  g.setLineDash([26, 22]);
+  for (const s of [-1, 1]) {
+    g.beginPath(); g.moveTo(s * 44, -ENV); g.lineTo(s * 44, -STOP); g.stroke();
+    g.beginPath(); g.moveTo(s * 44, STOP); g.lineTo(s * 44, ENV); g.stroke();
+    g.beginPath(); g.moveTo(-ENV, s * 44); g.lineTo(-STOP, s * 44); g.stroke();
+    g.beginPath(); g.moveTo(STOP, s * 44); g.lineTo(ENV, s * 44); g.stroke();
+  }
+  g.setLineDash([]);
+
+  /* ---- stop lines ---- */
+  g.fillStyle = 'rgba(240,244,250,.88)';
+  for (const d of DIRS) {
+    const a = pos(d, STOP, KERB), b = pos(d, STOP + 5, MEDIAN);
+    g.fillRect(Math.min(a.x, b.x), Math.min(a.y, b.y), Math.abs(b.x - a.x) || 5, Math.abs(b.y - a.y) || 5);
+  }
+
+  /* ---- zebra crossings: stripes run with the traffic flow ---- */
+  g.fillStyle = 'rgba(238,242,248,.86)';
+  const HALFB = CROSS_C, HALFZ = CROSS_W * .5;
+  for (const s of [-1, 1]) {                       /* crossing the N–S street */
+    for (let x = -KERB + 3; x < KERB - 4; x += 24)
+      g.fillRect(x, s * HALFB - HALFZ, 11, CROSS_W);
+  }
+  for (const s of [-1, 1]) {                       /* crossing the E–W street */
+    for (let y = -KERB + 3; y < KERB - 4; y += 24)
+      g.fillRect(s * HALFB - HALFZ, y, CROSS_W, 11);
+  }
+  /* stop bars just before each crossing (the crossing box itself stays clear) */
+  g.restore();
+}
+
+function drawLaneArrows(g) {
+  const arrow = (x, y, ang, kind) => {
+    g.save(); g.translate(x, y); g.rotate(ang);
+    g.fillStyle = 'rgba(236,240,246,.72)';
+    g.beginPath();
+    g.moveTo(20, 0); g.lineTo(2, -7); g.lineTo(2, -3);
+    g.lineTo(-22, -3); g.lineTo(-22, 3); g.lineTo(2, 3); g.lineTo(2, 7);
+    g.closePath(); g.fill();
+    if (kind === 'L' || kind === 'R') {
+      const s = kind === 'L' ? -1 : 1;
+      g.beginPath();
+      g.moveTo(-4, s * 18); g.lineTo(-4, s * 4); g.lineTo(-1, s * 4);
+      g.lineTo(-8, s * -1.5); g.lineTo(-15, s * 4); g.lineTo(-12, s * 4); g.lineTo(-12, s * 18);
+      g.closePath(); g.fill();
+    }
+    g.restore();
+  };
+  for (const d of DIRS) {
+    arrow(pos(d, STOP + 46, OFF2).x, pos(d, STOP + 46, OFF2).y, TH[d], 'S');
+    arrow(pos(d, STOP + 46, OFF1).x, pos(d, STOP + 46, OFF1).y, TH[d], 'LR'[d === 'N' || d === 'S' ? 0 : 1]);
+  }
+  /* turn-only lane marks in the median-side lane */
+  for (const d of DIRS) {
+    const q = pos(d, STOP + 108, OFF1);
+    g.save(); g.translate(q.x, q.y); g.rotate(TH[d]);
+    g.fillStyle = 'rgba(236,240,246,.5)';
+    g.font = 'bold 26px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText('L', 0, 0);
+    g.restore();
+  }
+}
+
+function buildEnv() {
+  env = document.createElement('canvas');
+  env.width = env.height = PX;
+  const g = env.getContext('2d');
+  g.save();
+  g.scale(EK, EK); g.translate(ENV, ENV);       /* now drawing in world units */
+
+  /* ground / city block base */
+  g.fillStyle = '#191d23'; g.fillRect(-ENV, -ENV, ENV * 2, ENV * 2);
+
+  /* pavement (the "plus" shape) — sidewalk colour */
+  g.fillStyle = '#585e66';
+  g.fillRect(-SIDE, -ENV, SIDE * 2, ENV * 2);
+  g.fillRect(-ENV, -SIDE, ENV * 2, SIDE * 2);
+  /* inner pavement shading so the kerb reads */
+  g.fillStyle = '#666d75';
+  g.fillRect(-SIDE, -ENV, SIDE * 2, ENV * 2);
+  g.fillRect(-ENV, -SIDE, ENV * 2, SIDE * 2);
+
+  /* road */
+  g.fillStyle = '#33373d';
+  g.fillRect(-KERB, -ENV, KERB * 2, ENV * 2);
+  g.fillRect(-ENV, -KERB, ENV * 2, KERB * 2);
+  /* very subtle asphalt variation */
+  g.fillStyle = 'rgba(255,255,255,.012)';
+  for (let i = 0; i < 260; i++) {
+    const x = srange(-KERB, KERB), y = srange(-ENV, ENV);
+    g.fillRect(x, y, srange(20, 90), srange(6, 26));
+  }
+  for (let i = 0; i < 260; i++) {
+    const y = srange(-KERB, KERB), x = srange(-ENV, ENV);
+    g.fillRect(x, y, srange(6, 26), srange(20, 90));
+  }
+
+  drawMarkings(g);
+
+  /* rounded kerbs at the four corners of the junction */
+  g.fillStyle = '#33373d';
+  for (const sx of [-1, 1]) for (const sy of [-1, 1]) {
+    g.beginPath();
+    g.moveTo(sx * KERB, sy * KERB);
+    g.arc(sx * KERB, sy * KERB, 15, 0, TAU);
+    g.fill();
+  }
+  drawLaneArrows(g);
+
+  /* ------- city blocks: buildings, shadowed, with a hint of height ------- */
+  const blocks = [];
+  for (const sx of [-1, 1]) for (const sy of [-1, 1]) {
+    const x0 = sx * (SIDE + 16), x1 = sx * (ENV - 40);
+    const y0 = sy * (SIDE + 16), y1 = sy * (ENV - 40);
+    const park = (sx > 0 && sy < 0);            /* NE quadrant becomes a park */
+    for (let bx = Math.min(x0, x1); bx < Math.max(x0, x1); bx += 150) {
+      for (let by = Math.min(y0, y1); by < Math.max(y0, y1); by += 150) {
+        const w = srange(78, 128), h = srange(78, 128);
+        if (park) { blocks.push({ x: bx + 20, y: by + 20, w, h, park: 1, t: srand() }); continue; }
+        const shade = srange(0, 1);
+        blocks.push({
+          x: bx + srange(6, 26), y: by + srange(6, 26), w, h,
+          c: shade < .3 ? '#2c3138' : shade < .62 ? '#242a32' : '#1e232a',
+          top: shade > .55 ? '#333a44' : '#2a3038',
+          t: srand(), hgt: srange(10, 30),
+        });
+      }
+    }
+  }
+  /* building shadows first */
+  for (const b of blocks) {
+    if (b.park) continue;
+    g.fillStyle = 'rgba(0,0,0,.34)';
+    rr(g, b.x + 5, b.y + 6, b.w, b.h, 5); g.fill();
+  }
+  for (const b of blocks) {
+    if (b.park) {
+      g.fillStyle = '#243a2c'; rr(g, b.x, b.y, b.w, b.h, 10); g.fill();
+      continue;
+    }
+    g.fillStyle = b.c; rr(g, b.x, b.y, b.w, b.h, 5); g.fill();
+    g.fillStyle = b.top; rr(g, b.x + 4, b.y + 4, b.w - 8, b.h - 8, 4); g.fill();
+    /* roof furniture */
+    g.fillStyle = 'rgba(0,0,0,.28)';
+    rr(g, b.x + b.w * .18, b.y + b.h * .28, b.w * .28, b.h * .22, 3); g.fill();
+    g.fillStyle = 'rgba(255,255,255,.05)';
+    rr(g, b.x + b.w * .56, b.y + b.h * .55, b.w * .24, b.h * .2, 3); g.fill();
+    /* lit windows at night are added live, not baked in */
+  }
+  /* trees in the park + along the pavements */
+  const tree = (x, y, r) => {
+    g.fillStyle = 'rgba(0,0,0,.35)'; g.beginPath(); g.arc(x + 3, y + 4, r, 0, TAU); g.fill();
+    g.fillStyle = '#2f5138'; g.beginPath(); g.arc(x, y, r, 0, TAU); g.fill();
+    g.fillStyle = '#3a6144'; g.beginPath(); g.arc(x - r * .2, y - r * .2, r * .68, 0, TAU); g.fill();
+  };
+  for (const b of blocks) if (b.park) {
+    for (let i = 0; i < 7; i++)
+      tree(b.x + srange(12, b.w - 12), b.y + srange(12, b.h - 12), srange(11, 19));
+  }
+  for (let i = 0; i < 90; i++) {
+    const leg = (srand() * 4) | 0, along = srange(-ENV, ENV);
+    const side = srand() < .5 ? -1 : 1;
+    const lat = side * srange(84, 96);
+    let x, y;
+    if (leg === 0) { x = lat; y = along; }
+    else if (leg === 1) { x = along; y = lat; }
+    else if (leg === 2) { x = -lat; y = along; }
+    else { x = along; y = -lat; }
+    if (Math.abs(x) < SIDE && Math.abs(y) < 260) continue;   /* keep the junction clear */
+    tree(x, y, srange(8, 13));
+  }
+  g.restore();
+}
+
+/* --------------------------------------------------------------- sprites */
+function makeSprite(w, h, fn) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  fn(c.getContext('2d'), w, h); return c;
+}
+let sprHead, sprLamp, sprRed, sprBlue, sprAmber, sprSignal;
+
+function buildSprites() {
+  sprHead = makeSprite(256, 192, (g, w, h) => {
+    const grd = g.createLinearGradient(0, 0, w, 0);
+    grd.addColorStop(0, 'rgba(255,246,214,.55)');
+    grd.addColorStop(.35, 'rgba(255,238,196,.22)');
+    grd.addColorStop(1, 'rgba(255,232,180,0)');
+    g.fillStyle = grd;
+    g.beginPath();
+    g.moveTo(0, h / 2); g.lineTo(w * .18, h * .06); g.lineTo(w, 0);
+    g.lineTo(w, h); g.lineTo(w * .18, h * .94); g.closePath(); g.fill();
+    const c = g.createRadialGradient(0, h / 2, 0, 0, h / 2, h * .5);
+    c.addColorStop(0, 'rgba(255,250,225,.85)'); c.addColorStop(1, 'rgba(255,240,200,0)');
+    g.fillStyle = c; g.beginPath(); g.arc(0, h / 2, h * .5, 0, TAU); g.fill();
+  });
+  sprLamp = makeSprite(256, 256, (g, w, h) => {
+    const c = g.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, w / 2);
+    c.addColorStop(0, 'rgba(255,226,164,.42)');
+    c.addColorStop(.45, 'rgba(255,214,150,.16)');
+    c.addColorStop(1, 'rgba(255,206,140,0)');
+    g.fillStyle = c; g.fillRect(0, 0, w, h);
+  });
+  const dot = (col, mid, edge) => makeSprite(96, 96, (g, w, h) => {
+    const c = g.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, w / 2);
+    c.addColorStop(0, 'rgba(255,255,255,.95)');
+    c.addColorStop(.18, col);
+    c.addColorStop(.42, mid);
+    c.addColorStop(1, edge);
+    g.fillStyle = c; g.fillRect(0, 0, w, h);
+  });
+  sprRed = dot('rgba(255,90,80,.9)', 'rgba(255,50,40,.45)', 'rgba(255,40,30,0)');
+  sprBlue = dot('rgba(120,180,255,.95)', 'rgba(60,120,255,.5)', 'rgba(40,90,255,0)');
+  sprAmber = dot('rgba(255,200,120,.9)', 'rgba(255,150,40,.45)', 'rgba(255,140,30,0)');
+}
+
+/* ------------------------------------------------------------------- draw */
+function worldTransform() {
+  ctx.setTransform(dpr * V.scale, 0, 0, dpr * V.scale,
+    dpr * (VW / 2 - V.x * V.scale), dpr * (VH / 2 - V.y * V.scale));
+}
+function visibleWorld(pad) {
+  const hw = VW / (2 * V.scale) + pad, hh = VH / (2 * V.scale) + pad;
+  return { x0: V.x - hw, x1: V.x + hw, y0: V.y - hh, y1: V.y + hh };
+}
+
+function drawCarBody(c) {
+  const L = c.len, W = c.wid, hl = L / 2, hw = W / 2;
+  ctx.save();
+  ctx.translate(c.x, c.y); ctx.rotate(c.th);
+  /* shadow */
+  ctx.fillStyle = 'rgba(0,0,0,.30)';
+  rr(ctx, -hl + 3, -hw + 4, L, W, Math.min(7, hw)); ctx.fill();
+  /* wheels */
+  ctx.fillStyle = '#15171b';
+  const wx = hl * .58, wy = hw + 1.5;
+  rr(ctx, -wx - 7, -wy, 13, 5, 2); ctx.fill();
+  rr(ctx, wx - 6, -wy, 13, 5, 2); ctx.fill();
+  rr(ctx, -wx - 7, wy - 5, 13, 5, 2); ctx.fill();
+  rr(ctx, wx - 6, wy - 5, 13, 5, 2); ctx.fill();
+  /* body */
+  let grd = c._g;
+  if (!grd) {
+    grd = ctx.createLinearGradient(0, -hw, 0, hw);
+    grd.addColorStop(0, rgb(c.col, .68));
+    grd.addColorStop(.16, rgb(c.col, 1.02));
+    grd.addColorStop(.52, rgb(c.col, 1.16));
+    grd.addColorStop(.86, rgb(c.col, .84));
+    grd.addColorStop(1, rgb(c.col, .52));
+    c._g = grd;
+  }
+  ctx.fillStyle = grd;
+  rr(ctx, -hl, -hw, L, W, Math.min(c.emergency ? 6 : 7, hw * .95)); ctx.fill();
+  /* cabin / windscreen */
+  const cab = c.emergency ? .40 : .30;
+  ctx.fillStyle = 'rgba(20,26,36,.72)';
+  rr(ctx, -hl + L * .26, -hw + W * .17, L * cab, W * .66, 4); ctx.fill();
+  ctx.fillStyle = 'rgba(28,36,50,.62)';
+  rr(ctx, -hl + L * .58, -hw + W * .2, L * .17, W * .6, 3); ctx.fill();
+  /* roof highlight */
+  ctx.fillStyle = 'rgba(255,255,255,.11)';
+  rr(ctx, -hl + L * .3, -hw + W * .4, L * .24, W * .2, 3); ctx.fill();
+  /* long vehicles get a body seam */
+  if (L > 66) {
+    ctx.strokeStyle = 'rgba(0,0,0,.3)'; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.moveTo(hl * .12, -hw + 1); ctx.lineTo(hl * .12, hw - 1); ctx.stroke();
+  }
+  if (c.emergency) {
+    ctx.fillStyle = '#d8232a';
+    rr(ctx, -hl + L * .10, -hw + 1.5, L * .34, W - 3, 3); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,.85)';
+    rr(ctx, -hl + L * .30, -hw + 1.5, 6, W - 3, 2); ctx.fill();
+    rr(ctx, -hl + L * .40, -hw + 1.5, 6, W - 3, 2); ctx.fill();
+  }
+  ctx.restore();
+}
+
+/* the light-based parts of a car, drawn in the additive pass */
+function drawCarGlow(c, night, t) {
+  const hl = c.len / 2, hw = c.wid / 2;
+  const fx = Math.cos(c.th), fy = Math.sin(c.th);
+  const rx = -fy, ry = fx;
+  /* headlights switch on at dusk */
+  const on = c.emergency ? 1 : (night > .06 ? night : 0);
+  if (on > .02) {
+    for (const s of [-1, 1]) {
+      const ox = c.x + fx * (hl + 2) + rx * s * hw * .62;
+      const oy = c.y + fy * (hl + 2) + ry * s * hw * .62;
+      ctx.save();
+      ctx.translate(ox, oy); ctx.rotate(c.th);
+      ctx.globalAlpha = (c.emergency ? .62 : .46) * (0.35 + on * .65);
+      ctx.drawImage(sprHead, -6, -(c.emergency ? 150 : 118) / 2, c.emergency ? 340 : 265, c.emergency ? 150 : 118);
+      ctx.restore();
+    }
+    /* two pooled beams a little way in front */
+    ctx.globalAlpha = .30 * (0.3 + on * .7);
+    ctx.save();
+    ctx.translate(c.x + fx * (hl + (c.emergency ? 150 : 110)), c.y + fy * (hl + (c.emergency ? 150 : 110)));
+    ctx.rotate(c.th);
+    ctx.drawImage(sprHead, -60, -(c.emergency ? 210 : 150) / 2, 150, c.emergency ? 210 : 150);
+    ctx.restore();
+  }
+  /* tail lamps */
+  const brake = c._brake;
+  for (const s of [-1, 1]) {
+    const ox = c.x - fx * (hl - 1) + rx * s * hw * .6;
+    const oy = c.y - fy * (hl - 1) + ry * s * hw * .6;
+    ctx.globalAlpha = (brake ? .95 : .55) * (0.45 + night * .55);
+    const sz = brake ? 17 : 12;
+    ctx.drawImage(sprRed, ox - sz / 2, oy - sz / 2, sz, sz);
+  }
+  /* emergency flashers */
+  if (c.emergency) {
+    const onb = (t * 3.6) % 1 < .5;
+    const s2 = 30 + Math.sin(t * 24) * 4;
+    const A = onb ? sprBlue : sprRed, B = onb ? sprRed : sprBlue;
+    ctx.globalAlpha = .95;
+    ctx.drawImage(A, c.x + fx * hl * .45 - s2 / 2 - rx * hw, c.y + fy * hl * .45 - s2 / 2 - ry * hw, s2, s2);
+    ctx.drawImage(B, c.x + fx * hl * .45 - s2 / 2 + rx * hw, c.y + fy * hl * .45 - s2 / 2 + ry * hw, s2, s2);
+  }
+  ctx.globalAlpha = 1;
+}
+/* brake lamps are part of the solid pass so they read in daylight too */
+function drawCarTail(c, night) {
+  if (c.v > -1 && c._brakeLamp === false) return;
+  const hl = c.len / 2, hw = c.wid / 2;
+  const fx = Math.cos(c.th), fy = Math.sin(c.th), rx = -fy, ry = fx;
+  if (c.v > 4 && !c._braking) return;
+  ctx.fillStyle = '#8c1f22';
+  for (const s of [-1, 1]) {
+    const ox = c.x - fx * (hl - 1.6) + rx * s * hw * .62;
+    const oy = c.y - fy * (hl - 1.6) + ry * s * hw * .62;
+    ctx.save(); ctx.translate(ox, oy); ctx.rotate(c.th);
+    rr(ctx, -2.6, -2.2, 5.2, 4.4, 1.6); ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawPed(p, wx, wy) {
+  const s = p.scale;
+  ctx.save();
+  ctx.translate(wx, wy);
+  ctx.fillStyle = 'rgba(0,0,0,.32)';
+  ctx.beginPath(); ctx.ellipse(1.6 * s, 2.4 * s, 5.4 * s, 4 * s, 0, 0, TAU); ctx.fill();
+  const sw = Math.sin(p.step) * 2.6 * s;
+  /* legs */
+  ctx.strokeStyle = rgb(p.pants, 1); ctx.lineWidth = 2.5 * s; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(sw, 4.6 * s); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(-sw, 4.6 * s); ctx.stroke();
+  /* torso */
+  ctx.fillStyle = rgb(p.shirt, 1);
+  ctx.beginPath(); ctx.ellipse(0, 0, 3.5 * s, 4.2 * s, 0, 0, TAU); ctx.fill();
+  /* arms */
+  ctx.strokeStyle = rgb(p.skin, 1); ctx.lineWidth = 2.1 * s;
+  ctx.beginPath(); ctx.moveTo(-1 * s, -1 * s); ctx.lineTo(-sw * .9, 2.6 * s); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(1 * s, -1 * s); ctx.lineTo(sw * .9, 2.6 * s); ctx.stroke();
+  /* head */
+  ctx.fillStyle = rgb(p.skin, 1.04);
+  ctx.beginPath(); ctx.arc(0, -3.6 * s, 2.6 * s, 0, TAU); ctx.fill();
+  ctx.fillStyle = 'rgba(28,24,20,.6)';
+  ctx.beginPath(); ctx.arc(0, -4.4 * s, 2.5 * s, Math.PI * 1.05, Math.PI * 1.95); ctx.fill();
+  ctx.restore();
+}
+
+/* ------------------------------------------------ traffic signal furniture */
+const signalPoles = [];
+function initSignals() {
+  for (const d of DIRS) {
+    /* mast on the far right corner, arm reaching over the approach */
+    const base = pos(d, -(HALF + 10), KERB + 8);          /* far side, right */
+    const armIn = pos(d, -(HALF + 10), MEDIAN + 8);
+    signalPoles.push({ d, x: base.x, y: base.y, ax: armIn.x, ay: armIn.y, th: TH[d] });
+  }
+}
+
+/* one head on a mast arm: three round lenses plus a protected-left arrow */
+function drawFace(bx, by, px, py, th, st, la, span) {
+  ctx.save();
+  ctx.translate(bx, by); ctx.rotate(th);
+  ctx.fillStyle = 'rgba(0,0,0,.45)'; rr(ctx, -span / 2 - 9, -11.5, span + 18, 23, 6); ctx.fill();
+  ctx.fillStyle = '#191d24'; rr(ctx, -span / 2 - 10, -12.5, span + 20, 23, 6); ctx.fill();
+  ctx.restore();
+  const cols = ['#ff3b30', '#ffb020', '#2fdc7a'];
+  const on = [st === 'red', st === 'amber', st === 'green'];
+  for (let i = 0; i < 3; i++) {
+    const off = (i - 1) * (span / 2 - 2);
+    const lx = bx + px * off, ly = by + py * off;
+    ctx.beginPath(); ctx.arc(lx, ly, 6.2, 0, TAU);
+    ctx.fillStyle = on[i] ? cols[i] : 'rgba(255,255,255,.08)'; ctx.fill();
+  }
+  const lx = bx + px * (span / 2 + 14), ly = by + py * (span / 2 + 14);
+  ctx.beginPath(); ctx.arc(lx, ly, 6.0, 0, TAU);
+  ctx.fillStyle = la ? '#2fdc7a' : 'rgba(255,255,255,.07)'; ctx.fill();
+  if (la) {
+    ctx.save(); ctx.translate(lx, ly); ctx.rotate(th);
+    ctx.strokeStyle = '#06210f'; ctx.lineWidth = 2.1; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(2.6, 3); ctx.lineTo(-2.4, 3);
+    ctx.lineTo(-2.4, -2.6); ctx.lineTo(-4.4, -2.6); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(-1.2, -5.2); ctx.lineTo(-4.6, -2.6);
+    ctx.lineTo(-1.2, 0); ctx.stroke();
+    ctx.restore();
+  }
+}
+
+/* pedestrian signal heads at both ends of every crossing */
+function drawPedFaces() {
+  for (const side of DIRS) {
+    const walk = pedWalk(sideAxis(side));
+    const tleft = pedTimeLeft(sideAxis(side));
+    const amber = !walk && tleft > 0 && tleft < 6;
+    for (const s2 of [-1, 1]) {
+      let x, y, th;
+      if (side === 'N') { x = s2 * (KERB + 12); y = -CROSS_C - 5; th = 0; }
+      else if (side === 'S') { x = s2 * (KERB + 12); y = CROSS_C + 5; th = Math.PI; }
+      else if (side === 'E') { x = CROSS_C + 5; y = s2 * (KERB + 12); th = -Math.PI / 2; }
+      else { x = -CROSS_C - 5; y = s2 * (KERB + 12); th = Math.PI / 2; }
+      ctx.save(); ctx.translate(x, y); ctx.rotate(th);
+      ctx.fillStyle = 'rgba(0,0,0,.45)'; rr(ctx, -7.6, -7.6, 15.2, 15.2, 3.6); ctx.fill();
+      ctx.fillStyle = '#161a20'; rr(ctx, -7.2, -7.2, 14.4, 14.4, 3.2); ctx.fill();
+      ctx.beginPath(); ctx.arc(0, 0, 4.6, 0, TAU);
+      ctx.fillStyle = walk ? '#31e08a' : (amber ? '#ffb020' : '#ff4d45'); ctx.fill();
+      if (walk) {
+        ctx.strokeStyle = '#06210f'; ctx.lineWidth = 1.5; ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(-1.6, 2.6); ctx.lineTo(-0.4, 0.2); ctx.lineTo(0.9, 1.6); ctx.lineTo(1.7, -2.2);
+        ctx.stroke();
+        ctx.beginPath(); ctx.arc(-0.6, -3.2, 1.15, 0, TAU); ctx.fillStyle = '#06210f'; ctx.fill();
+      } else {
+        ctx.fillStyle = '#2a0806';
+        rr(ctx, -2.2, -3.0, 4.4, 6.0, 2); ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+}
+
+function drawSignalBodies(t) {
+  for (const s of signalPoles) {
+    const d = s.d, st = lampFor(d), la = leftArrow(d);
+    const th = s.th;
+    const ux = Math.cos(th), uy = Math.sin(th);
+    const px = -uy, py = ux;                     /* to the right of the approach */
+    ctx.fillStyle = 'rgba(0,0,0,.4)';
+    ctx.beginPath(); ctx.arc(s.x + 3, s.y + 4, 7.5, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#333940'; ctx.beginPath(); ctx.arc(s.x, s.y, 7, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#5a626c'; ctx.beginPath(); ctx.arc(s.x, s.y, 3.6, 0, TAU); ctx.fill();
+    ctx.strokeStyle = '#333940'; ctx.lineWidth = 5.5; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(s.ax, s.ay); ctx.stroke();
+    /* one head for each of the two lanes of this approach */
+    drawFace(s.ax + px * 22, s.ay + py * 22, px, py, th, st, la, 58);
+    drawFace(s.ax - px * 20, s.ay - py * 20, px, py, th, st, la, 58);
+  }
+  drawPedFaces();
+}
+
+function drawSignalGlow() {
+  for (const s of signalPoles) {
+    const d = s.d, st = lampFor(d), la = leftArrow(d);
+    const th = s.th, ux = Math.cos(th), uy = Math.sin(th);
+    const px = -uy, py = ux;
+    for (const k of [-1, 1]) {
+      const bx = s.ax + px * 22 * k, by = s.ay + py * 22 * k, span = 58;
+      for (let i = 0; i < 3; i++) {
+        const lit = (i === 0 && st === 'red') || (i === 1 && st === 'amber') || (i === 2 && st === 'green');
+        if (!lit) continue;
+        const off = (i - 1) * (span / 2 - 2);
+        const lx = bx + px * off, ly = by + py * off, sz = i === 1 ? 58 : 64;
+        ctx.globalAlpha = .95;
+        ctx.drawImage(i === 0 ? sprRed : i === 1 ? sprAmber : sprBlue, lx - sz / 2, ly - sz / 2, sz, sz);
+      }
+      if (la) {
+        const lx = bx + px * (span / 2 + 14), ly = by + py * (span / 2 + 14), sz = 58;
+        ctx.globalAlpha = .9; ctx.drawImage(sprBlue, lx - sz / 2, ly - sz / 2, sz, sz);
+      }
+    }
+  }
+  for (const side of DIRS) {
+    const walk = pedWalk(sideAxis(side));
+    const tleft = pedTimeLeft(sideAxis(side));
+    const amber = !walk && tleft > 0 && tleft < 6;
+    for (const s2 of [-1, 1]) {
+      let x, y;
+      if (side === 'N') { x = s2 * (KERB + 12); y = -CROSS_C - 5; }
+      else if (side === 'S') { x = s2 * (KERB + 12); y = CROSS_C + 5; }
+      else if (side === 'E') { x = CROSS_C + 5; y = s2 * (KERB + 12); }
+      else { x = -CROSS_C - 5; y = s2 * (KERB + 12); }
+      ctx.globalAlpha = .6; const sz = 34;
+      ctx.drawImage(walk ? sprBlue : (amber ? sprAmber : sprRed), x - sz / 2, y - sz / 2, sz, sz);
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+/* ------------------------------------------------------------ street lamps */
+const lamps = [];
+function initLamps() {
+  for (const d of [1, -1]) {
+    for (let i = 0; i < 8; i++) {
+      const t = 215 + i * 195;
+      lamps.push({ x: 0, y: d * t, r: 1 });
+      lamps.push({ x: d * t, y: 0, r: 1 });
+      if (i % 2) lamps.push({ x: d * t, y: -86, r: .8 });
+      else lamps.push({ x: -86, y: d * t, r: .8 });
+    }
+  }
+}
+function drawLampPosts(night) {
+  const on = night > .25;
+  for (const L of lamps) {
+    ctx.fillStyle = 'rgba(0,0,0,.38)';
+    ctx.beginPath(); ctx.arc(L.x + 2.5, L.y + 3.5, 5.6 * L.r, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#3d434b';
+    ctx.beginPath(); ctx.arc(L.x, L.y, 5.2 * L.r, 0, TAU); ctx.fill();
+    ctx.fillStyle = on ? '#ffe9bd' : '#767d87';
+    ctx.beginPath(); ctx.arc(L.x, L.y, 2.6 * L.r, 0, TAU); ctx.fill();
+  }
+}
+function drawLampGlow(night) {
+  if (night <= .02) return;
+  for (const L of lamps) {
+    const R = 270 * L.r;
+    ctx.globalAlpha = night * .8 * L.r;
+    ctx.drawImage(sprLamp, L.x - R / 2 - 30, L.y - R / 2 - 30, R, R);
+  }
+  ctx.globalAlpha = 1;
+}

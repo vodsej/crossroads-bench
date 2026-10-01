@@ -1,0 +1,326 @@
+/* ================================================================ VEHICLES
+   Speeds are world units per second; 1 unit ≈ 0.1 m, so 140 u/s ≈ 50 km/h
+   and 46 u/s² ≈ 4.6 m/s².                                           */
+const ACC = 46, BRAKE_COMF = 58, BRAKE_MAX = 150, MIN_GAP = 7;
+const PED_SPEED = 15;
+
+const MODELS = [
+  { n: 'sedan', L: 44, W: 20, heavy: 0 },
+  { n: 'sedan', L: 46, W: 20, heavy: 0 },
+  { n: 'suv', L: 48, W: 22, heavy: .15 },
+  { n: 'hatch', L: 38, W: 19, heavy: 0 },
+  { n: 'van', L: 54, W: 22, heavy: .5 },
+  { n: 'truck', L: 78, W: 24, heavy: .85 },
+  { n: 'bus', L: 96, W: 24, heavy: .8 },
+];
+const CAR_COLORS = [
+  [224, 228, 234], [190, 194, 202], [106, 112, 124], [58, 62, 72],
+  [168, 48, 52], [200, 86, 44], [206, 154, 48], [46, 92, 170],
+  [42, 122, 94], [94, 62, 142], [214, 216, 216], [32, 34, 40],
+  [180, 96, 122], [72, 90, 106], [214, 178, 130], [140, 146, 156],
+];
+function rndColor() {
+  const c = pick(CAR_COLORS);
+  return [clamp(c[0] + rand(-15, 15), 0, 255) | 0,
+          clamp(c[1] + rand(-15, 15), 0, 255) | 0,
+          clamp(c[2] + rand(-15, 15), 0, 255) | 0];
+}
+/* lateral displacement of the body (emergency pull-over) — held through the
+   junction, then blended back to zero as the car leaves */
+function extraLat(c) {
+  if (c.s <= c.path.exitS) return c.lat;
+  const t = clamp((c.s - c.path.exitS) / 55, 0, 1);
+  return lerp(c.lat, 0, t);
+}
+/* 1 = the outer (kerb) lane, 0 = the inner (median) lane */
+function laneNorm(c) { return (c.off + c.lat) / OFF2; }
+
+function makeCar(dir, move, opt) {
+  opt = opt || {};
+  const m = opt.emergency ? { n: 'ambulance', L: 72, W: 26, heavy: .9 } : pick(MODELS);
+  const c = {
+    dir, move, lane: move === 'L' ? 1 : 0, path: buildPath(dir, move),
+    model: m, len: m.L, wid: m.W,
+    s: opt.s !== undefined ? opt.s : rand(0, 150), v: 0, lat: 0,
+    off: laneRoff(move === 'L' ? 1 : 0),
+    x: 0, y: 0, th: 0,
+    vmax: opt.emergency ? 205 : rand(116, 152) * (m.heavy > .6 ? .78 : 1),
+    acc: ACC * (m.heavy > .6 ? .58 : 1),
+    col: opt.emergency ? [246, 248, 252] : rndColor(),
+    emergency: !!opt.emergency,
+    waited: 0, counted: false, everMoved: false, braking: false, wheel: 0,
+  };
+  c.v = c.vmax * 0.5;                  // new arrivals always have room to speed up
+  return c;
+}
+
+function laneLoad(d) {
+  let n = 0;
+  for (const c of S.cars) if (c.dir === d) n++;
+  return n;
+}
+function spawnCar() {
+  const r = Math.random();
+  const move = r < .62 ? 'S' : (r < .90 ? 'R' : 'L');
+  /* feed the street carrying the least traffic, then take the first safe slot */
+  const order = DIRS.slice().sort((a, b) => laneLoad(a) - laneLoad(b));
+  const floor = SPAWN_D * 0.34;
+  for (const dir of order) {
+    let tail = Infinity;
+    for (const c of S.cars) if (c.dir === dir && c.move === move && c.s < tail) tail = c.s;
+    const at = tail === Infinity ? rand(SPAWN_D * 0.8, SPAWN_D)
+                                : tail - rand(92, 175);
+    if (at < floor) continue;                  // no room behind the queue here
+    const car = makeCar(dir, move);
+    car.s = at;
+    S.cars.push(car);
+    return;
+  }
+}
+
+/* ================================================================== PEOPLE */
+const SKIN = [[232, 198, 162], [206, 158, 118], [150, 102, 72], [238, 212, 180],
+              [214, 170, 132], [110, 76, 54], [172, 122, 88], [246, 220, 196]];
+const SHIRT = [[212, 78, 78], [66, 110, 192], [64, 152, 112], [226, 192, 72],
+               [152, 92, 172], [226, 228, 234], [88, 96, 112], [218, 132, 62],
+               [56, 62, 78], [180, 76, 132], [40, 44, 54]];
+const PANTS = [[62, 68, 84], [42, 46, 56], [96, 100, 112], [58, 66, 92], [122, 114, 106]];
+
+function makePed() {
+  const side = pick(DIRS);
+  const sgn = Math.random() < .5 ? 1 : -1;
+  const lat = srange(-CROSS_W * .5 + 7, CROSS_W * .5 - 7);
+  const edge = SIDE - 3, kerb = KERB + 4;
+  return pedSync({
+    side, axis: sideAxis(side),
+    skin: pick(SKIN), shirt: pick(SHIRT), pants: pick(PANTS),
+    scale: srange(.86, 1.12), phase: 0, waitT: 0, step: rand(0, TAU),
+    a0: -sgn * edge, a1: -sgn * kerb, a2: sgn * kerb, a3: sgn * edge,
+    cross: side === 'N' || side === 'S',
+    /* N → y = −CROSS_C, S → y = +CROSS_C, E → x = +CROSS_C, W → x = −CROSS_C */
+    fixed: ((side === 'S' || side === 'E') ? CROSS_C : -CROSS_C) + lat,
+    p: -sgn * edge, x: 0, y: 0,
+  });
+}
+function pedSync(p) {
+  if (p.cross) { p.x = p.p; p.y = p.fixed; } else { p.y = p.p; p.x = p.fixed; }
+  return p;
+}
+
+function updatePeds(dt) {
+  const target = 3 + S.density * 0.035;
+  if (S.peds.length < target && Math.random() < dt * (0.4 + S.density * 0.012))
+    S.peds.push(makePed());
+  const on = { NS: 0, EW: 0 };
+  for (let i = S.peds.length - 1; i >= 0; i--) {
+    const p = S.peds[i], cur = p.p;
+    if (p.phase === 0) {                                   // walk to the kerb
+      const st = Math.sign(p.a1 - cur) || 1;
+      if (Math.abs(p.a1 - cur) < 1.6) p.phase = 1;
+      else p.p = cur + st * PED_SPEED * p.scale * dt;
+    } else if (p.phase === 1) {                            // wait for the signal
+      p.waitT += dt;
+      if (pedWalk(p.axis)) p.phase = 2;
+      else if (p.waitT > 45) { S.peds.splice(i, 1); continue; }
+    } else if (p.phase === 2) {                            // crossing
+      const st = Math.sign(p.a2 - cur) || 1;
+      if (Math.abs(p.a2 - cur) < 1.6) p.phase = 3;
+      else p.p = cur + st * PED_SPEED * p.scale * dt;
+      if (Math.abs(cur) < KERB + 2) on[p.axis]++;          // only counts on the road
+    } else {                                               // clear the crossing
+      const st = Math.sign(p.a3 - cur) || 1;
+      if (Math.abs(p.a3 - cur) < 1.6) { S.peds.splice(i, 1); continue; }
+      p.p = cur + st * PED_SPEED * p.scale * dt;
+    }
+    pedSync(p);
+    p.step += dt * 9;
+  }
+  S.pedOn = on;
+}
+
+/* ==================================================================== CARS
+   Longitudinal control works in arc length `s` along the route:
+     • a red light is a wall at the stop line;
+     • the car in front, in the same physical lane, is a wall at its bumper;
+     • two routes that merge into the same outgoing lane must not do so at the
+       same time — the merge window is reserved.
+   ---------------------------------------------------------------------- */
+function updateCars(dt) {
+  const byDir = { N: [], S: [], E: [], W: [] };
+  for (const c of S.cars) byDir[c.dir].push(c);
+  for (const k in byDir) byDir[k].sort((a, b) => a.s - b.s);
+
+  /* Spill-back detection: a queue that has grown right up to the far side of
+     the junction. Only a *stopped* car close to the exit means the box would
+     be blocked — a car that is still rolling is simply driving away. */
+  const spill = {};
+  for (const o of S.cars) {
+    const d = o.s - o.path.exitS;
+    if (d > -20 && d < 34 && o.v < 26) spill[o.path.dirDest + '|' + o.path.roOut] = true;
+  }
+  /* the car nearest the merge point of every outgoing lane ("state" is the
+     distance to that lane's entry, so it compares across different routes) */
+  const merge = {};
+  for (const o of S.cars) {
+    const p = o.path, st = o.s - p.exitS;
+    if (st > -170 && st < 130) {
+      const k = p.dirDest + '|' + p.roOut;
+      if (!merge[k] || Math.abs(st) < Math.abs(merge[k].st)) merge[k] = { c: o, st: st };
+    }
+  }
+  function mergeBusy(c) {
+    const p = c.path;
+    if (!p.arc) return false;
+    const m = merge[p.dirDest + '|' + p.roOut];
+    return !!(m && m.c !== c && m.st > -120 && m.st < 60);
+  }
+
+  /* every car grouped by the lane it will leave on — the coordinate in which
+     two merging routes become comparable */
+  const byLeg = {};
+  for (const o of S.cars) {
+    const k = o.path.dirDest + '|' + o.path.roOut;
+    (byLeg[k] || (byLeg[k] = [])).push(o);
+  }
+
+  const ev = S.emer && !S.emer.done ? S.emer : null;
+  const evNear = ev && ev.s < ev.path.stopS + 950;
+  S.queues.N = S.queues.S = S.queues.E = S.queues.W = 0;
+
+  for (let i = S.cars.length - 1; i >= 0; i--) {
+    const c = S.cars[i], p = c.path, green = signalState(c.dir, c.move) === 'green';
+    const ln = laneNorm(c);
+    let target = c.vmax, stopAt = Infinity;
+
+    /* --- traffic signal + clearance rule ---------------------------------- */
+    if (c.s < p.stopS) {
+      if (c.emergency) {
+        if (c.s > p.stopS - 320) target = Math.min(target, 120);
+      } else {
+        const held = evNear && (!ev || ev.dir !== c.dir);
+        /* Only enter the box if there is still time to leave it, otherwise a
+           car turning off a side street would be caught in the middle when
+           the cross traffic starts. */
+        let clear = true;
+        if (green && !held) {
+          const trav = (p.exitS + 40 - p.stopS) / Math.max(c.v, c.vmax * 0.72);
+          if (greenLeft(c.dir) + AMBER < trav + 0.3) clear = false;
+        }
+        if (!green || held || !clear) {
+          const rem = p.stopS - c.s;
+          if (signalState(c.dir, c.move) === 'red' || held || !clear ||
+              rem > c.v * c.v / (2 * 74) + 12) stopAt = Math.min(stopAt, p.stopS - 1);
+        } else if (c.s > p.stopS - 60 && spill[p.dirDest + '|' + p.roOut]) {
+          /* never block the box while the far side is still jammed */
+          stopAt = Math.min(stopAt, p.stopS - 1);
+        }
+      }
+    }
+
+    /* --- merging into a shared outgoing lane ----------------------------- */
+    if (!c.emergency && c.s < p.stopS && mergeBusy(c)) stopAt = Math.min(stopAt, p.stopS - 1);
+
+    /* --- a left turn crosses the oncoming stream: wait for a clear box ---- */
+    if (!c.emergency && c.move === 'L' && c.s < p.stopS) {
+      const opp = byDir[OPP[c.dir]];
+      for (let j = 0; j < opp.length; j++) {
+        const o = opp[j];
+        if (o.emergency) continue;
+        if (o.s > o.path.stopS - 4 && o.s < o.path.exitS - 26) {
+          stopAt = Math.min(stopAt, p.stopS - 1); break;
+        }
+      }
+    }
+
+    /* --- yield to pedestrians on the crossing being turned across -------- */
+    if (!c.emergency && p.arc && c.s < p.stopS && S.pedOn[sideAxis(p.exLeg)] > 0) {
+      const rem = p.stopS - c.s;
+      if (rem > c.v * c.v / (2 * 52) + 16) stopAt = Math.min(stopAt, p.stopS - 1);
+    }
+
+    /* --- the car ahead --------------------------------------------------
+       Two cars on the same approach are ordered by arc length; cars that only
+       share the outgoing lane (a merging turn) are ordered by how far each is
+       past its own exit. Both give a true distance along the shared path. */
+    const myFront = c.s + c.len * .5;
+    const myOut = c.s - p.exitS;
+    const list = byDir[c.dir];
+    for (let j = 0; j < list.length; j++) {
+      const o = list[j];
+      if (o === c) continue;
+      if (Math.abs(o.off - c.off) > 15) continue;       // a different entry lane
+      if (o.s + o.len * .5 <= myFront) continue;        // its nose is behind mine
+      if (o.s - c.s > 900) continue;
+      const head = o.s - (o.len + c.len) * .5 - MIN_GAP - (o.v > 1 ? 0 : 5);
+      if (head < stopAt) stopAt = head;
+    }
+    /* cars from another approach that merge into the same outgoing lane */
+    const mergedList = byLeg[p.dirDest + '|' + p.roOut];
+    if (mergedList) for (let j = 0; j < mergedList.length; j++) {
+      const o = mergedList[j];
+      if (o === c) continue;
+      const oOut = o.s - o.path.exitS;
+      const gap = oOut - myOut;
+      if (oOut + o.len * .5 <= myFront) continue;
+      if (gap > 900) continue;
+      const head = c.s + gap - (o.len + c.len) * .5 - MIN_GAP - (o.v > 1 ? 0 : 5);
+      if (head < stopAt) stopAt = head;
+    }
+
+    /* --- longitudinal control -------------------------------------------- */
+    if (stopAt < Infinity) {
+      const room = stopAt - c.s;
+      if (room <= 1.5) target = 0;
+      else { const vSafe = Math.sqrt(2 * BRAKE_COMF * room); if (vSafe < target) target = vSafe; }
+    }
+    const dv = target - c.v;
+    let a = Math.min(c.acc, Math.max(-BRAKE_MAX, dv >= 0 ? dv * 0.95 : dv * 2.0));
+    if (!c.everMoved) a = Math.max(a, 0);
+    c.v = Math.max(0, c.v + a * dt);
+    if (c.v > 1.5) c.everMoved = true;
+    c.s += c.v * dt;
+    if (stopAt < Infinity && c.s > stopAt) { c.s = stopAt; c.v = 0; }   // never overlap
+    c.wheel += c.v * dt;
+
+    /* --- pull over for the emergency vehicle ------------------------------ */
+    let wantLat = 0;
+    if (ev && ev !== c && ev.dir === c.dir && c.s < p.stopS + 280) {
+      const rel = c.s - ev.s;
+      if (rel > -1200 && rel < 1700) wantLat = -Math.min(26, c.off * 0.8);
+    }
+    c.lat += (wantLat - c.lat) * Math.min(1, dt * 2.4);
+
+    /* --- queue accounting -------------------------------------------------- */
+    if (c.s < p.stopS && c.s > p.stopS - 820 && c.v < 34) { S.queues[c.dir]++; c.waited += dt; }
+
+    /* --- pose -------------------------------------------------------------- */
+    samplePath(p, c.s, c);
+    const off = extraLat(c);
+    if (off) { const fr = Rvec(c.th); c.x += fr[0] * off; c.y += fr[1] * off; }
+
+    /* --- statistics & retirement ------------------------------------------- */
+    if (!c.counted && c.s >= p.exitS) {
+      c.counted = true;
+      if (!c.emergency) { S.passed++; S.waitSum += c.waited; S.waitN++; S.passTimes.push(S.time); }
+    }
+    if (c.s >= p.total - 8) {
+      if (c.emergency) { S.emer = null; S.emerCool = 3; }
+      S.cars.splice(i, 1);
+      continue;
+    }
+    if (!isFinite(c.x) || !isFinite(c.y)) S.cars.splice(i, 1);
+  }
+}
+
+/* ================================================================ EMERGENCY */
+function dispatchEmergency() {
+  if (S.emer && !S.emer.done) { S.flash = 1; return; }
+  const dir = S.emerDir || (S.emerDir = DIRS[(Math.random() * 4) | 0]);
+  const c = makeCar(dir, 'S', { emergency: true, s: 16 });
+  c.off = OFF2;
+  c.lat = 0;
+  S.emer = c;
+  S.cars.push(c);
+  S.flash = 1;
+  S.emerDir = DIRS[(DIRS.indexOf(dir) + 1) % 4];
+}

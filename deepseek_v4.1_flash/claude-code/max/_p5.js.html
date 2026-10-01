@@ -1,0 +1,315 @@
+
+/* ================================================================ SIM LOOP */
+const ROADX = 6000;
+function stepSim(h) {
+  S.time += h;
+  if (!S.todFreeze) S.tod = (S.tod + h / DAY_LEN) % 1;
+  updateSignals(h);
+  /* spawning */
+  S.spawnAcc += h * (S.density * 0.0135);         // vehicles per second of sim time
+  while (S.spawnAcc >= 1) {
+    S.spawnAcc -= 1;
+    if (S.cars.length < 400) spawnCar();
+  }
+  updatePeds(h);
+  updateCars(h);
+  if (S.emerCool > 0) { S.emerCool -= h; if (S.emerCool <= 0) S.emerCool = 0; }
+  /* rolling throughput window */
+  const cut = S.time - 60;
+  while (S.passTimes.length && S.passTimes[0] < cut) S.passTimes.shift();
+  if (S.flash > 0) S.flash = Math.max(0, S.flash - h * 2.2);
+  if (S.hitFlash > 0) S.hitFlash = Math.max(0, S.hitFlash - h * 3);
+}
+
+/* ================================================================== RENDER */
+let vignette = null;
+function buildVignette() {
+  vignette = document.createElement('canvas');
+  vignette.width = Math.max(2, Math.round(VW / 2)); vignette.height = Math.max(2, Math.round(VH / 2));
+  const g = vignette.getContext('2d');
+  const c = g.createRadialGradient(vignette.width / 2, vignette.height / 2, 0,
+    vignette.width / 2, vignette.height / 2, Math.max(vignette.width, vignette.height) * .72);
+  c.addColorStop(0, 'rgba(0,0,0,0)');
+  c.addColorStop(.62, 'rgba(0,0,0,0)');
+  c.addColorStop(1, 'rgba(0,0,0,.5)');
+  g.fillStyle = c; g.fillRect(0, 0, vignette.width, vignette.height);
+}
+
+function render(t) {
+  const night = nightFactor();
+  worldTransform();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  /* ground + road bed extending well past the baked environment */
+  const hw = VW / (2 * V.scale) + 80, hh = VH / (2 * V.scale) + 80;
+  ctx.fillStyle = '#14171c';
+  ctx.fillRect(V.x - hw, V.y - hh, hw * 2, hh * 2);
+  ctx.fillStyle = '#33373d';
+  ctx.fillRect(-KERB, -ROADX, KERB * 2, ROADX * 2);
+  ctx.fillRect(-ROADX, -KERB, ROADX * 2, KERB * 2);
+  ctx.fillStyle = '#585e66';
+  ctx.fillRect(-SIDE, -ROADX, SIDE * 2, ROADX * 2);
+  ctx.fillRect(-ROADX, -SIDE, ROADX * 2, SIDE * 2);
+  ctx.drawImage(env, -ENV, -ENV, ENV * 2, ENV * 2);
+
+  drawLampPosts(night);
+  drawSignalBodies(t);
+
+  const view = { x0: V.x - hw, x1: V.x + hw, y0: V.y - hh, y1: V.y + hh };
+  const pad = 120;
+
+  /* pedestrians */
+  if (V.scale > .32) {
+    for (const p of S.peds) {
+      if (p.x < view.x0 - 30 || p.x > view.x1 + 30 || p.y < view.y0 - 30 || p.y > view.y1 + 30) continue;
+      drawPed(p, p.x, p.y);
+    }
+  }
+  /* vehicles */
+  for (const c of S.cars) {
+    if (c.x < view.x0 - pad || c.x > view.x1 + pad) continue;
+    if (c.y < view.y0 - pad || c.y > view.y1 + pad) continue;
+    drawCarBody(c);
+  }
+
+  /* ---- night fall ---- */
+  if (night > .01) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'multiply';
+    ctx.fillStyle = 'rgba(' + (52 + (1 - night) * 200).toFixed(0) + ',' +
+      (62 + (1 - night) * 195).toFixed(0) + ',' +
+      (96 + (1 - night) * 155).toFixed(0) + ',1)';
+    ctx.fillRect(V.x - hw, V.y - hh, hw * 2, hh * 2);
+    ctx.restore();
+  }
+
+  /* ---- artificial light ---- */
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  drawLampGlow(night);
+  for (const c of S.cars) {
+    if (c.x < view.x0 - pad || c.x > view.x1 + pad) continue;
+    if (c.y < view.y0 - pad || c.y > view.y1 + pad) continue;
+    drawCarGlow(c, night, t);
+  }
+  drawSignalGlow(t, night);
+  ctx.restore();
+
+  /* ---- screen-space finish ---- */
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  if (V.user) {
+    /* nothing special — the vignette already frames the view */
+  }
+  ctx.drawImage(vignette, 0, 0, VW, VH);
+  if (S.flash > .01) {
+    ctx.fillStyle = 'rgba(255,90,90,' + (S.flash * .28).toFixed(3) + ')';
+    ctx.fillRect(0, 0, VW, VH);
+  }
+}
+
+/* =================================================================== UI */
+const $ = id => document.getElementById(id);
+const UI = {
+  den: $('den'), denVal: $('denVal'), spd: $('spd'), spdVal: $('spdVal'),
+  tod: $('tod'), todVal: $('todVal'), bPause: $('bPause'), bStep: $('bStep'),
+  bDay: $('bDay'), bEmer: $('bEmer'), bReset: $('bReset'), panel: $('panel'),
+  panelHd: $('panelHd'), cv: $('cv'),
+  sPassed: $('sPassed'), sWait: $('sWait'), sRate: $('sRate'), sLive: $('sLive'),
+  clock: $('clocktxt'), sunico: $('sunico'), sigNS: $('sigNS'), sigEW: $('sigEW'),
+  q: { N: $('qN'), S: $('qS'), E: $('qE'), W: $('qW') },
+  qb: { N: $('qbN'), S: $('qbS'), E: $('qbE'), W: $('qbW') },
+  qr: { N: $('qrowN'), S: $('qrowS'), E: $('qrowE'), W: $('qrowW') },
+};
+function sliderFill(el) {
+  const p = ((el.value - el.min) / (el.max - el.min)) * 100;
+  el.style.setProperty('--p', p + '%');
+}
+UI.den.oninput = () => { S.density = +UI.den.value; UI.denVal.textContent = UI.den.value; sliderFill(UI.den); };
+UI.spd.oninput = () => { S.scale = +UI.spd.value; UI.spdVal.textContent = S.scale.toFixed(1) + '×'; sliderFill(UI.spd); };
+UI.tod.oninput = () => {
+  S.tod = +UI.tod.value; S.todFreeze = true;
+  UI.bDay.classList.remove('on'); UI.bDay.querySelector('span').textContent = 'Time frozen';
+};
+UI.bPause.onclick = () => setPaused(!S.paused);
+UI.bStep.onclick = () => { S.paused = true; S.stepOnce = true; syncPause(); };
+UI.bDay.onclick = () => {
+  S.todFreeze = !S.todFreeze;
+  UI.bDay.classList.toggle('on', S.todFreeze);
+  UI.bDay.querySelector('span').textContent = S.todFreeze ? 'Time frozen' : 'Freeze time (day)';
+  if (S.todFreeze) { UI.tod.value = S.tod; }
+};
+UI.bEmer.onclick = () => dispatchEmergency();
+UI.bReset.onclick = () => {
+  S.passed = 0; S.waitSum = 0; S.waitN = 0; S.passTimes.length = 0;
+};
+UI.panelHd.onclick = () => {
+  UI.panel.classList.toggle('collapsed');
+  UI.cv.textContent = UI.panel.classList.contains('collapsed') ? '▸' : '▾';
+};
+function setPaused(v) { S.paused = v; syncPause(); }
+function syncPause() {
+  UI.bPause.innerHTML = S.paused
+    ? '▶ <span>Resume</span> <span class="key">Space</span>'
+    : '❚❚ <span>Pause</span> <span class="key">Space</span>';
+  UI.bPause.classList.toggle('on', S.paused);
+}
+
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); setPaused(!S.paused); }
+  else if (e.key === 'e' || e.key === 'E') dispatchEmergency();
+  else if (e.key === 'r' || e.key === 'R') UI.bReset.onclick();
+});
+window.addEventListener('blur', () => { setPaused(true); });
+
+/* ---- camera ---- */
+const pointers = new Map();
+let dragBase = null, pinchBase = null;
+cv.addEventListener('pointerdown', e => {
+  cv.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 1) {
+    dragBase = { x: e.clientX, y: e.clientY, vx: V.x, vy: V.y };
+    cv.classList.add('grabbing');
+  } else if (pointers.size === 2) {
+    const p = [...pointers.values()];
+    pinchBase = { d: Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y), s: V.scale,
+      mx: (p[0].x + p[1].x) / 2, my: (p[0].y + p[1].y) / 2, vx: V.x, vy: V.y };
+    dragBase = null;
+  }
+});
+cv.addEventListener('pointermove', e => {
+  if (!pointers.has(e.pointerId)) return;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 1 && dragBase) {
+    const dx = e.clientX - dragBase.x, dy = e.clientY - dragBase.y;
+    if (Math.abs(dx) + Math.abs(dy) > 2) V.user = true;
+    V.x = dragBase.vx - dx / V.scale;
+    V.y = dragBase.vy - dy / V.scale;
+    clampCam();
+  } else if (pointers.size === 2 && pinchBase) {
+    const p = [...pointers.values()];
+    const d = Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y);
+    const mx = (p[0].x + p[1].x) / 2, my = (p[0].y + p[1].y) / 2;
+    const ns = clamp(pinchBase.s * (d / Math.max(1, pinchBase.d)), V.min, V.max);
+    V.scale = ns; V.user = true;
+    V.x = pinchBase.vx - (mx - pinchBase.mx) / ns;
+    V.y = pinchBase.vy - (my - pinchBase.my) / ns;
+    clampCam();
+  }
+});
+function endPointer(e) {
+  pointers.delete(e.pointerId);
+  if (pointers.size === 0) { dragBase = null; cv.classList.remove('grabbing'); }
+  if (pointers.size < 2) pinchBase = null;
+}
+cv.addEventListener('pointerup', endPointer);
+cv.addEventListener('pointercancel', endPointer);
+cv.addEventListener('wheel', e => {
+  e.preventDefault();
+  const f = Math.exp(-e.deltaY * 0.0014);
+  const ns = clamp(V.scale * f, V.min, V.max);
+  const wx = V.x + (e.clientX - VW / 2) / V.scale;
+  const wy = V.y + (e.clientY - VH / 2) / V.scale;
+  V.scale = ns; V.user = true;
+  V.x = wx - (e.clientX - VW / 2) / ns;
+  V.y = wy - (e.clientY - VH / 2) / ns;
+  clampCam();
+}, { passive: false });
+cv.addEventListener('dblclick', () => { V.user = false; V.x = 0; V.y = 0; V.scale = V.base; });
+function clampCam() {
+  const lim = 1500;
+  V.x = clamp(V.x, -lim, lim); V.y = clamp(V.y, -lim, lim);
+}
+let follow = false;
+window.addEventListener('keydown', e => {
+  if (e.key === 'f' || e.key === 'F') follow = !follow;
+});
+
+/* ---- statistics ---- */
+let statAcc = 0;
+function updateHud() {
+  const q = S.queues;
+  UI.sPassed.textContent = S.passed;
+  const w = S.waitN ? S.waitSum / S.waitN : 0;
+  UI.sWait.innerHTML = w.toFixed(1) + '<span class="u">s</span>';
+  UI.sRate.innerHTML = S.passTimes.length + '<span class="u">/min</span>';
+  UI.sLive.textContent = S.cars.length;
+  const maxq = Math.max(5, q.N, q.S, q.E, q.W);
+  for (const d of DIRS) {
+    const n = q[d];
+    UI.q[d].textContent = n;
+    UI.qb[d].style.width = Math.min(100, (n / maxq) * 100) + '%';
+    const r = UI.qr[d];
+    r.classList.toggle('warn', n >= 5 && n < 11);
+    r.classList.toggle('bad', n >= 11);
+  }
+  const hh = Math.floor(S.tod * 24), mm = Math.floor((S.tod * 24 % 1) * 60);
+  UI.clock.textContent = (hh < 10 ? '0' : '') + hh + ':' + (mm < 10 ? '0' : '') + mm;
+  const night = nightFactor() > .5;
+  UI.sunico.className = night ? 'moon' : 'sun';
+  const ph = PHASES[S.phase];
+  const nm = S.allRedT > 0 ? 'ALL RED' : S.amberFor ? 'AMBER' : PHASE_NAME[S.phase];
+  UI.sigNS.textContent = 'N–S: ' + (PAIR(S.phase[0]) === 'NS' && !S.amberFor && S.allRedT <= 0 ? (ph.serve === 'left' ? 'left arrow' : 'through') : 'stopped');
+  UI.sigEW.textContent = 'E–W: ' + (PAIR(S.phase[0]) === 'EW' && !S.amberFor && S.allRedT <= 0 ? (ph.serve === 'left' ? 'left arrow' : 'through') : 'stopped');
+  document.title = S.passed + ' cars · ' + nm;
+  UI.bEmer.querySelector('span').textContent = S.emer ? 'Emergency en route' : 'Dispatch emergency vehicle';
+  UI.bEmer.classList.toggle('on', !!S.emer);
+}
+
+/* ================================================================== BOOT */
+function boot() {
+  resize();
+  buildSprites();
+  buildEnv();
+  initSignals();
+  initLamps();
+  buildVignette();
+  sliderFill(UI.den); sliderFill(UI.spd); sliderFill(UI.tod);
+  S.density = +UI.den.value; S.scale = +UI.spd.value; S.tod = +UI.tod.value;
+  UI.denVal.textContent = UI.den.value;
+  UI.spdVal.textContent = S.scale.toFixed(1) + '×';
+  syncPause();
+  /* pre-warm the streets so the junction is busy straight away */
+  for (let i = 0; i < 70; i++) {
+    const c = makeCar(pick(DIRS), Math.random() < .62 ? 'S' : Math.random() < .55 ? 'R' : 'L');
+    c.s = rand(0, Math.min(2400, 2400 * i / 70 + 60));
+    for (const o of S.cars) if (o.dir === c.dir && o.s > c.s - 60 && o.s < c.s + 60) c.s += 70;
+    S.cars.push(c);
+  }
+  for (let i = 0; i < 14; i++) S.peds.push(makePed());
+  last = performance.now();
+  requestAnimationFrame(tick);
+}
+
+let last = 0;
+function tick(now) {
+  requestAnimationFrame(tick);
+  let dt = (now - last) / 1000;
+  last = now;
+  if (!isFinite(dt) || dt <= 0) dt = 1 / 60;
+  if (dt > 0.5) dt = 1 / 60;                         // tab was hidden
+
+  let simDt;
+  if (S.paused) simDt = S.stepOnce ? 1 / 60 : 0;
+  else simDt = Math.min(dt * S.scale, 0.30);
+  S.stepOnce = false;
+
+  const H = 1 / 40;
+  let rest = simDt, guard = 0;
+  while (rest > 1e-6 && guard++ < 80) { const h = Math.min(rest, H); stepSim(h); rest -= h; }
+
+  S.live = S.cars.length;
+  if (follow && S.emer) { V.x = S.emer.x; V.y = S.emer.y; V.user = true; }
+
+  const t = S.time;
+  render(t);
+
+  statAcc += dt;
+  if (statAcc > 0.22) { statAcc = 0; updateHud(); }
+}
+
+boot();
+</script>
+</body>
+</html>

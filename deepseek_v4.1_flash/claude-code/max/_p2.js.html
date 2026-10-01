@@ -1,0 +1,310 @@
+<script>
+"use strict";
+/* =====================================================================
+   CITY INTERSECTION — top-down traffic simulation
+   Single file, no dependencies, Canvas 2D.
+   ===================================================================== */
+
+/* ---------------------------------------------------------------- utils */
+const TAU = Math.PI * 2;
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const rand = (a, b) => a + Math.random() * (b - a);
+const randi = (a, b) => Math.floor(rand(a, b + 1));
+const pick = a => a[(Math.random() * a.length) | 0];
+function norm(a) { a %= TAU; return a < 0 ? a + TAU : a; }
+function angDiff(a, b) { let d = (b - a) % TAU; if (d > Math.PI) d -= TAU; if (d < -Math.PI) d += TAU; return d; }
+
+/* deterministic pseudo-random — used only for the static city layout */
+let seed = 20240611;
+function srand() { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; }
+const srange = (a, b) => a + srand() * (b - a);
+const spick = a => a[(srand() * a.length) | 0];
+
+/* ---------------------------------------------------------------- geometry
+   Screen coordinates: +x east, +y south. Junction box = [-100,100]^2.
+
+   An approach is named after the direction the traffic comes FROM, r is the
+   driver's right-hand side (screen-right = h rotated +90°, i.e. right-hand
+   traffic: southbound uses the west half of the north leg, and so on):
+     N  comes from the north, travels south   h=( 0, 1)  r=(-1, 0)
+     S  comes from the south, travels north   h=( 0,-1)  r=( 1, 0)
+     E  comes from the east,  travels west    h=(-1, 0)  r=( 0,-1)
+     W  comes from the west,  travels east    h=( 1, 0)  r=( 0, 1)
+
+   A point on a carriageway is addressed by
+        P = -d*h + ro*r          (d = distance still to travel to the centre)
+   Lane 0 is the kerb-side lane (ro = OFF2) and lane 1 the median-side lane
+   (ro = OFF1). Left turns start from lane 1, right turns and through traffic
+   from lane 0 — as in a real intersection.
+
+   A physical LEG is named by where it lies: 'N' is the northern leg.
+   Traffic leaving along leg L travels with the vectors of approach OPP[L].
+   ------------------------------------------------------------------------ */
+const MPH = 0.447;                         // world units per mph-ish (visual balance
+                                           // between realism and a readable frame)
+
+const HALF = 100;                          // half size of the junction box
+const MEDIAN = 10;                         // painted median between directions
+const LANE_W = 34;
+const OFF1 = MEDIAN + LANE_W * 0.5;        //  27 – centre of the inner lane
+const OFF2 = MEDIAN + LANE_W * 1.5;        //  61 – centre of the outer lane
+const KERB = MEDIAN + LANE_W * 2;          //  78 – kerb line
+const WALK = 22;                           // sidewalk width
+const SIDE = KERB + WALK;                  // 100 – outer edge of the sidewalk
+const CROSS_C = 124;                       // crosswalk centreline
+const CROSS_W = 34;
+const STOP = 143;                          // stop line
+const SPAWN_D = 1150;                        // path origin, just off screen
+
+const DIRV = {
+  N: { h: [0, 1], r: [-1, 0] },
+  S: { h: [0, -1], r: [1, 0] },
+  E: { h: [-1, 0], r: [0, -1] },
+  W: { h: [1, 0], r: [0, 1] },
+};
+const DIRS = ['N', 'S', 'E', 'W'];
+const OPP = { N: 'S', S: 'N', E: 'W', W: 'E' };
+const TH = { N: Math.PI / 2, S: -Math.PI / 2, E: Math.PI, W: 0 };
+/* exit LEG for each movement — the leg the traffic drives away down.
+   Coming from the west travelling east: straight leaves along the east leg,
+   a right turn leaves along the south leg, a left turn along the north leg. */
+const EXITS = {
+  W: { straight: 'E', right: 'S', left: 'N' },
+  E: { straight: 'W', right: 'N', left: 'S' },
+  N: { straight: 'S', right: 'W', left: 'E' },
+  S: { straight: 'N', right: 'E', left: 'W' },
+};
+/* The lanes of a departure direction are the lanes of that approach's frame,
+   so addressing the outgoing stop line as pos(dirDest, -STOP, laneRoff(k))
+   lands exactly on lane k of the destination leg. Left turns enter and leave
+   on the median-side lane, through and right turns on the kerb-side lane. */
+const exitLane = move => move === 'L' ? 1 : 0;
+const laneRoff = lane => lane === 0 ? OFF2 : OFF1;
+const PAIR = a => (a === 'N' || a === 'S') ? 'NS' : 'EW';   // street of a leg/approach
+/* crosswalk on the northern or southern side spans the north–south street */
+const sideAxis = s => (s === 'N' || s === 'S') ? 'NS' : 'EW';
+
+function pos(dir, d, ro) {
+  const v = DIRV[dir];
+  return { x: -d * v.h[0] + ro * v.r[0], y: -d * v.h[1] + ro * v.r[1] };
+}
+
+/* ------------------------------------------------------------ world state */
+const S = {
+  time: 0,
+  tod: 0.30, todFreeze: false,
+  scale: 1, paused: false, stepOnce: false, density: 60,
+  cars: [], peds: [], emer: null,
+  passed: 0, waitSum: 0, waitN: 0, passTimes: [], live: 0,
+  spawnAcc: 0, pedAcc: 0, emerCool: 0, emerCount: 0,
+  phase: 'NS_T', phaseT: 0, amberFor: null, allRedT: 0,
+  queues: { N: 0, S: 0, E: 0, W: 0 },
+  hitFlash: 0,
+};
+const DAY_LEN = 170;                        // seconds per full day
+function nightFactor() {
+  const t = S.tod, a = 0.145, b = 0.31, c = 0.71, d = 0.87;
+  if (t >= b && t <= c) return 0;
+  if (t > a && t < b) return 1 - (t - a) / (b - a);
+  if (t > c && t < d) return (t - c) / (d - c);
+  return 1;
+}
+
+/* ------------------------------------------------------- traffic signal FSM
+   NS_L → NS_T → EW_L → EW_T → …   each transition amber → all-red.
+   'NS' serves the north & south approaches, 'EW' the east & west approaches.
+   ------------------------------------------------------------------------ */
+const PHASES = {
+  NS_L: { pair: 'NS', serve: 'left', dur: 5.0 },
+  NS_T: { pair: 'NS', serve: 'thru', dur: 13.0 },
+  EW_L: { pair: 'EW', serve: 'left', dur: 5.0 },
+  EW_T: { pair: 'EW', serve: 'thru', dur: 13.0 },
+};
+const AMBER = 2.5, ALLRED = 0.8, PED_LEAD = 1.6;
+const PHASE_ORDER = ['NS_L', 'NS_T', 'EW_L', 'EW_T'];
+const PHASE_NAME = { NS_L: 'N–S LEFT ARROW', NS_T: 'N–S THROUGH', EW_L: 'E–W LEFT ARROW', EW_T: 'E–W THROUGH' };
+
+const nextPhaseName = f => PHASE_ORDER[(PHASE_ORDER.indexOf(f) + 1) % 4];
+/* how many vehicles are waiting for a given phase */
+function phaseDemand(name) {
+  const ph = PHASES[name];
+  let n = 0;
+  for (const c of S.cars) {
+    if (c.s > c.path.stopS || c.path.stopS - c.s > 520) continue;
+    if (PAIR(c.dir) !== ph.pair) continue;
+    if (ph.serve === 'left' ? c.move === 'L' : c.move !== 'L') n++;
+  }
+  return n;
+}
+/* Actuated control: a protected-left phase nobody is waiting for is skipped,
+   and when it does run it is only as long as the queue needs. */
+function advancePhase() {
+  let next = nextPhaseName(S.phase);
+  if (PHASES[next].serve === 'left' && phaseDemand(next) === 0) next = nextPhaseName(next);
+  S.phase = next; S.phaseT = 0;
+  if (PHASES[next].serve === 'left')
+    PHASES[next].dur = clamp(2.6 + phaseDemand(next) * 0.95, 3.6, 9.0);
+  else PHASES[next].dur = 13.5;
+}
+function updateSignals(dt) {
+  S.phaseT += dt;
+  const ph = PHASES[S.phase];
+  if (S.amberFor) {                                  // the pair that just ended
+    if (S.phaseT >= AMBER) { S.amberFor = null; S.phaseT = 0; S.allRedT = ALLRED; }
+    if (S.phaseT > ph.dur + AMBER) S.phaseT = 0;     // safety net
+    return;
+  }
+  if (S.allRedT > 0) {
+    S.allRedT -= dt;
+    if (S.allRedT <= 0) { S.allRedT = 0; advancePhase(); }
+    return;
+  }
+  if (S.phaseT >= ph.dur) S.amberFor = ph.pair;       // next phase goes amber
+}
+/* movement: 'L' left (lane 1) | 'S' through (lane 0) | 'R' right (lane 0) */
+function signalState(d, move) {
+  const ph = PHASES[S.phase];
+  if (S.allRedT > 0 || S.amberFor) return 'red';
+  if (PAIR(d) !== ph.pair) return 'red';
+  if (ph.serve === 'left') return move === 'L' ? 'green' : 'red';
+  return move === 'L' ? 'red' : 'green';
+}
+/* the lamp shown on the mast of an approach */
+function lampFor(d) {
+  if (S.amberFor) return PAIR(d) === S.amberFor ? 'amber' : 'red';
+  if (S.allRedT > 0) return 'red';
+  const ph = PHASES[S.phase];
+  return PAIR(d) === ph.pair ? 'green' : 'red';
+}
+/* the lamp that will follow the one currently displayed */
+function nextLampFor(d) {
+  const i = PHASE_ORDER.indexOf(S.phase);
+  const j = S.amberFor ? (i + 1) % 4 : i;      // amber → the next phase's pair
+  return PAIR(d) === PHASES[PHASE_ORDER[j]].pair ? 'green' : 'red';
+}
+/* seconds of green still available to this approach's pair (0 = held) */
+function greenLeft(d) {
+  if (S.amberFor || S.allRedT > 0) return 0;
+  const ph = PHASES[S.phase];
+  return PAIR(d) === ph.pair ? Math.max(0, ph.dur - S.phaseT) : 0;
+}
+function leftArrow(d) {
+  if (S.amberFor || S.allRedT > 0) return false;
+  const ph = PHASES[S.phase];
+  return PAIR(d) === ph.pair && ph.serve === 'left';
+}
+/* pedestrians may walk across `axis` while the other street flows */
+function pedWalk(axis) {
+  if (S.allRedT > 0 || S.amberFor) return false;
+  return PAIR(S.phase[0]) !== axis && S.phaseT > PED_LEAD;
+}
+function pedTimeLeft(axis) {
+  if (S.amberFor || S.allRedT > 0) return 0;
+  const ph = PHASES[S.phase];
+  if (PAIR(S.phase[0]) === axis) return 0;
+  return Math.max(0, ph.dur - S.phaseT);
+}
+
+/* ==================================================================== paths
+   Every vehicle follows one of twelve cached splines: pre-leg (straight),
+   optional circular arc through the box, post-leg (straight).
+   ------------------------------------------------------------------- */
+function accum(pts) {
+  const cum = [0];
+  for (let i = 1; i < pts.length; i++)
+    cum.push(cum[i - 1] + Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y));
+  return { pts, cum, len: cum[cum.length - 1] };
+}
+function segAt(leg, s) {
+  const { pts, cum } = leg;
+  if (s <= 0) return pts[0];
+  const L = cum[cum.length - 1];
+  if (s >= L) return pts[pts.length - 1];
+  let lo = 0, hi = cum.length - 1;
+  while (lo < hi - 1) { const m = (lo + hi) >> 1; if (cum[m] <= s) lo = m; else hi = m; }
+  const t = (s - cum[lo]) / Math.max(1e-9, cum[lo + 1] - cum[lo]);
+  return { x: lerp(pts[lo].x, pts[lo + 1].x, t), y: lerp(pts[lo].y, pts[lo + 1].y, t) };
+}
+
+/* unit vector 90° to the LEFT of a screen heading (y points down) */
+const Lvec = th => [Math.sin(th), -Math.cos(th)];
+/* unit vector 90° to the RIGHT of a screen heading */
+const Rvec = th => [-Math.sin(th), Math.cos(th)];
+const R_LEFT = 170, R_RIGHT = 82;          // turn radii; 82 lands the tangent on the stop line
+
+const pathCache = {};
+function buildPath(dir, move) {
+  const key = dir + move;
+  if (pathCache[key]) return pathCache[key];
+
+  const exLeg = EXITS[dir][move === 'L' ? 'left' : move === 'R' ? 'right' : 'straight'];
+  const dirDest = OPP[exLeg];                          // travel direction on the way out
+  const off = laneRoff(move === 'L' ? 1 : 0);          // entry lane offset
+  const roOut = laneRoff(exitLane(move));              // departure lane offset
+  const h = DIRV[dir].h, hd = DIRV[dirDest].h;
+  const ra = DIRV[dir].r, rd = DIRV[dirDest].r;
+
+  let A, B, arc = null, arcLen = 0, dA = STOP, dB = -STOP;
+  if (move === 'S') {
+    A = pos(dir, STOP, off);                           // entry stop line
+    B = pos(dirDest, -STOP, roOut);                    // exit, one stop-line out
+  } else {
+    const R = move === 'L' ? R_LEFT : R_RIGHT;
+    const nv = (move === 'L' ? Lvec : Rvec)(TH[dir]);   // centre side, entering
+    const n2 = (move === 'L' ? Lvec : Rvec)(TH[dirDest]); // centre side, leaving
+    // centre c = A + nv*R = B + n2*R  with  A = pos(dir,dA,off),
+    // B = pos(dirDest,dB,roOut).  h ⟂ hd  ⇒  solve the 2×2 system directly.
+    const Dx = roOut * rd[0] - off * ra[0] + (n2[0] - nv[0]) * R;
+    const Dy = roOut * rd[1] - off * ra[1] + (n2[1] - nv[1]) * R;
+    dA = -(Dx * h[0] + Dy * h[1]);
+    dB = (Dx * hd[0] + Dy * hd[1]);
+    A = pos(dir, dA, off);
+    B = pos(dirDest, dB, roOut);
+    const cx = A.x + nv[0] * R, cy = A.y + nv[1] * R;
+    const th0 = Math.atan2(A.y - cy, A.x - cx);
+    const th1 = Math.atan2(B.y - cy, B.x - cx);
+    let sw = norm(th1 - th0);
+    if (sw > Math.PI) sw -= TAU;                       // → (−π,π], ±π/2 for a 90° turn
+    arc = { cx, cy, R, th0, sw };
+    arcLen = Math.abs(sw) * R;
+  }
+
+  const farOut = pos(dirDest, -SPAWN_D, roOut);
+  const origin = pos(dir, SPAWN_D, off);
+  const pre = accum(move === 'S' ? [origin, A, B] : [origin, A]);
+  const post = accum([B, farOut]);
+  const p = {
+    key, dir, move, exLeg, dirDest, off, roOut, pre, post, arc,
+    dirTh: TH[dir], depTh: TH[dirDest],
+    preLen: pre.len, arcLen, exitLen: post.len,
+    stopS: SPAWN_D - STOP,                             // entry stop line
+    exitS: (move === 'S' ? pre.len : pre.len + arcLen),
+    total: pre.len + arcLen + post.len,
+  };
+  p.sCrossIn = p.stopS + (STOP - CROSS_C);             // entry crosswalk centre
+  p.sCrossOut = p.exitS - (STOP - CROSS_C);            // exit crosswalk centre
+  p.pathDirOffset = off;                               // lane offset while inbound
+  pathCache[key] = p;
+  return p;
+}
+function allPaths() { const a = []; for (const d of DIRS) for (const m of ['S', 'L', 'R']) a.push(buildPath(d, m)); return a; }
+
+function samplePath(p, s, out) {
+  const s1 = p.pre.len, s2 = s1 + p.arcLen;
+  if (s <= s1) {
+    const q = segAt(p.pre, s); out.x = q.x; out.y = q.y; out.th = p.dirTh;
+  } else if (p.arc && s < s2) {
+    const a = p.arc, th = a.th0 + a.sw * ((s - s1) / p.arcLen);
+    out.x = a.cx + a.R * Math.cos(th); out.y = a.cy + a.R * Math.sin(th);
+    out.th = th + (a.sw > 0 ? Math.PI / 2 : -Math.PI / 2);
+  } else {
+    const q = segAt(p.post, s - s2); out.x = q.x; out.y = q.y; out.th = p.depTh;
+  }
+  return out;
+}
+/* curvature at arc-length s (1/radius) */
+function curvAt(p, s) {
+  if (!p.arc) return 0;
+  return (s > p.pre.len && s < p.pre.len + p.arcLen) ? 1 / p.arc.R : 0;
+}
