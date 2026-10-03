@@ -1,0 +1,740 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>City Intersection Simulator</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#101418;
+    font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#dfe6ee;
+    -webkit-user-select:none;user-select:none;touch-action:none}
+  #cv{position:fixed;inset:0;width:100%;height:100%;display:block}
+  .panel{position:fixed;background:rgba(12,16,22,.82);border:1px solid rgba(120,150,180,.25);
+    border-radius:12px;padding:10px 14px;backdrop-filter:blur(6px);z-index:5}
+  #ctrl{top:10px;left:10px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;max-width:calc(100vw - 20px)}
+  #stats{top:10px;right:10px;min-width:200px;font-size:12.5px;line-height:1.5}
+  #ctrl label{font-size:12px;display:flex;align-items:center;gap:6px;white-space:nowrap}
+  #ctrl input[type=range]{width:110px;accent-color:#4aa3ff}
+  button{background:#20304a;border:1px solid #3a5a8a;color:#cfe2ff;border-radius:8px;
+    padding:5px 10px;font-size:12.5px;cursor:pointer}
+  button:active{transform:scale(.96)}
+  button.hot{background:#6e1a26;border-color:#c04050;color:#ffdfe4}
+  b{color:#8fd0ff}
+  .k{color:#9fb4c8}
+  @media (max-width:640px){
+    #stats{font-size:11px;min-width:0;top:auto;bottom:10px;right:10px;left:10px}
+    #ctrl{gap:6px;padding:8px}
+    #ctrl input[type=range]{width:76px}
+  }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+
+<div id="ctrl" class="panel">
+  <label>Traffic <input id="dens" type="range" min="0.1" max="2.4" step="0.05" value="1">
+    <span id="densV" class="k">1.0&times;</span></label>
+  <button id="spd">Speed 1&times;</button>
+  <button id="pause">&#10074;&#10074; Pause</button>
+  <button id="emerg" class="hot">&#10013; Emergency vehicle</button>
+</div>
+
+<div id="stats" class="panel">
+  <div><span class="k">Cars passed:</span> <b id="sPassed">0</b> &nbsp;<span class="k">On screen:</span> <b id="sAlive">0</b> &nbsp;<span class="k">Peds:</span> <b id="sPeds">0</b> &nbsp;<span class="k">Gave up:</span> <b id="sQuit">0</b></div>
+  <div><span class="k">Avg wait:</span> <b id="sWait">0.0 s</b></div>
+  <div style="margin-top:4px" class="k">Queue length:</div>
+  <div><span class="k">W&rarr;E</span> <b id="q0">0</b> &nbsp;<span class="k">S&rarr;N</span> <b id="q1">0</b></div>
+  <div><span class="k">E&rarr;W</span> <b id="q2">0</b> &nbsp;<span class="k">N&rarr;S</span> <b id="q3">0</b></div>
+  <div id="sPhase" class="k" style="margin-top:4px"></div>
+</div>
+
+<script>
+"use strict";
+/* ============ constants ============ */
+const R = 60, CELL = 20, GRID = 6, F = 820, STOP = 80;
+const VMAX = 80, CARW = 13, TAU = Math.PI * 2;
+const SPAWN_BASE = 0.12; // veh/s per inflow at density 1
+const rand = (a, b) => a + Math.random() * (b - a);
+const ri = n => Math.floor(Math.random() * n);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+
+/* ============ crosswalks (must exist before route blockers) ============ */
+const CWS = [
+  { x0: -78, x1: -64, y0: -R, y1: 0,  ax: 'v', ln: -71, grp: 0 },
+  { x0: -78, x1: -64, y0: 0,  y1: R,  ax: 'v', ln: -71, grp: 0 },
+  { x0: 64,  x1: 78,  y0: -R, y1: 0,  ax: 'v', ln: 71,  grp: 1 },
+  { x0: 64,  x1: 78,  y0: 0,  y1: R,  ax: 'v', ln: 71,  grp: 1 },
+  { x0: -R, x1: 0, y0: -78, y1: -64, ax: 'h', ln: -71, grp: 2 },
+  { x0: 0,  x1: R, y0: -78, y1: -64, ax: 'h', ln: -71, grp: 2 },
+  { x0: -R, x1: 0, y0: 64,  y1: 78,  ax: 'h', ln: 71,  grp: 3 },
+  { x0: 0,  x1: R, y0: 64,  y1: 78,  ax: 'h', ln: 71,  grp: 3 },
+];
+
+/* ============ routes ============ */
+function arc(cx, cy, r, a0, a1, n) {
+  const p = [];
+  for (let i = 1; i <= n; i++) {
+    const a = a0 + (a1 - a0) * i / n;
+    p.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]);
+  }
+  return p;
+}
+// Eastbound template: inner lane y=15 (through / left), outer lane y=45 (through / right)
+function eastWays(m) {
+  if (m === 'T')  return [[-F,15],[-STOP,15],[-R,15],[R,15],[F,15]];
+  if (m === 'T2') return [[-F,45],[-STOP,45],[-R,45],[R,45],[F,45]];
+  if (m === 'L') return [[-F,15],[-STOP,15],[-R,15],
+      ...arc(-60,-60,75, Math.PI/2, 0, 14), [15,-R],[15,-STOP],[15,-F]];
+  return [[-F,45],[-STOP,45],[-R,45],
+      ...arc(-60,60,15, -Math.PI/2, 0, 8), [-45,R],[-45,STOP],[-45,F]];
+}
+// a: 0 = E-bound(from W), 1 = N-bound(from S), 2 = W-bound(from E), 3 = S-bound(from N)
+const rot  = (i,p)=> i===0?p : i===1?[p[1],-p[0]] : i===2?[-p[0],-p[1]] : [-p[1],p[0]];
+const rotV = (i,v)=> rot(i,v);
+
+const routes = [], inflows = [];
+const MAN = ['T','L','T2','R'];
+for (let a = 0; a < 4; a++) {
+  const grp = [];
+  for (let m = 0; m < 4; m++) {
+    const raw = eastWays(MAN[m]).map(p => rot(a, p));
+    const pts = [[raw[0][0], raw[0][1]]], cs = [0];
+    let len = 0;
+    for (let k = 0; k < raw.length - 1; k++) {
+      const A = raw[k], B = raw[k + 1];
+      const d = Math.hypot(B[0] - A[0], B[1] - A[1]);
+      const n = Math.max(1, Math.ceil(d / 6));
+      for (let j = 1; j <= n; j++) {
+        pts.push([A[0] + (B[0] - A[0]) * j / n, A[1] + (B[1] - A[1]) * j / n]);
+        len += d / n; cs.push(len);
+      }
+    }
+    const cells = []; let last = null;
+    for (let k = 0; k < pts.length; k++) {
+      const p = pts[k];
+      if (Math.abs(p[0]) < R && Math.abs(p[1]) < R) {
+        const key = Math.floor((p[0] + R) / CELL) + GRID * Math.floor((p[1] + R) / CELL);
+        if (key !== last) { cells.push({ key, s: cs[k] }); last = key; }
+      } else last = null;
+    }
+    const bl = [];
+    for (const cw of CWS) {
+      let s0 = null;
+      for (let k = 0; k < pts.length; k++) {
+        const p = pts[k];
+        if (p[0] >= cw.x0 && p[0] <= cw.x1 && p[1] >= cw.y0 && p[1] <= cw.y1) { s0 = cs[k]; break; }
+      }
+      if (s0 !== null && s0 > 2) bl.push({ cw, s: s0 });
+    }
+    bl.sort((x, y) => x.s - y.s);
+    const rt = {
+      id: routes.length, ai: a, man: MAN[m],
+      phase: (a === 0 || a === 2) ? 1 : 0, // a: 0=E,1=N,2=W,3=S -> E/W = EW axis(1), N/S = NS axis(0)
+      pts, cs, len, stopS: F - STOP, cells, bl,
+      dir: rotV(a, [1, 0]),
+    };
+    routes.push(rt); grp.push(rt.id);
+  }
+  inflows.push(grp); // [innerT, innerL, outerT, outerR]
+}
+
+/* ============ helpers ============ */
+function posAt(rt, s) {
+  const cs = rt.cs;
+  if (s <= 0) return { x: rt.pts[0][0], y: rt.pts[0][1] };
+  if (s >= rt.len) { const p = rt.pts[rt.pts.length - 1]; return { x: p[0], y: p[1] }; }
+  let lo = 0, hi = cs.length - 1;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (cs[m] < s) lo = m + 1; else hi = m; }
+  const i = Math.max(1, lo), t = (s - cs[i - 1]) / Math.max(1e-6, cs[i] - cs[i - 1]);
+  const A = rt.pts[i - 1], B = rt.pts[i];
+  return { x: A[0] + (B[0] - A[0]) * t, y: A[1] + (B[1] - A[1]) * t };
+}
+const keyCell = (x, y) => Math.floor((x + R) / CELL) + GRID * Math.floor((y + R) / CELL);
+
+/* ============ state ============ */
+let cars = [], peds = [], nextId = 1, emerg = null;
+let passed = 0, quitN = 0, waitSum = 0, waitN = 0, simT = 0, dtAcc = 0;
+/* cycle: protected left -> through -> yellow -> all-red, for each axis */
+const SEQ = [['L',0,9],['G',0,18],['Y',0,3],['A',-1,1.6],['L',1,9],['G',1,18],['Y',1,3],['A',-1,1.6]];
+const lights = { i: 0, t: 0 };
+const phaseDur = () => SEQ[lights.i][2];
+function routeState(rt) {
+  const [k, d] = SEQ[lights.i];
+  if (rt.man === 'L') return k === 'L' && d === rt.phase ? 'green' : 'red';
+  if (d !== rt.phase) return 'red';
+  return k === 'G' ? 'green' : k === 'Y' ? 'yellow' : 'red';
+}
+function lampState(d) {
+  const [k, a] = SEQ[lights.i];
+  if (a !== d) return 'red';
+  return k === 'G' ? 'green' : k === 'Y' ? 'yellow' : k === 'L' ? 'arrow' : 'red';
+}
+function walkGrp(g) {
+  const [k, a] = SEQ[lights.i];
+  if (a !== (g < 2 ? 0 : 1)) return 'dont';
+  return k === 'G' ? 'walk' : k === 'Y' ? 'clr' : 'dont';
+}
+
+/* ============ cars ============ */
+const CARCOL = ['#d94f4f','#4f7fd9','#e0b64a','#59b36b','#b06ad0','#e2e2e6','#3c4652',
+  '#e07b3e','#4fb8b0','#8a4f3c','#c8c832','#7a869a','#2e6f9e','#a03a5c','#44603c'];
+function mkCar(rt) {
+  return { id: nextId++, r: rt, s: 0, v: VMAX * 0.6, L: 24 + Math.random() * 8,
+    col: CARCOL[ri(CARCOL.length)], brake: false, rage: 0, waitT: null,
+    resv: null, blk: null, lead: null, leadG: 1e9, dodge: 0, dodgeT: 0,
+    px: rt.pts[0][0], py: rt.pts[0][1], hx: rt.dir[0], hy: rt.dir[1],
+    done: false, emerg: false, rageQuit: false,
+    blink: rt.man === 'L' ? 'l' : (rt.man === 'R' ? 'r' : null) };
+}
+function trySpawn(h) {
+  if (cars.length >= 112) return;
+  for (let a = 0; a < 4; a++) {
+    const g = inflows[a];
+    const rIn = routes[g[0]], rInL = routes[g[1]], rOut = routes[g[2]], rOutR = routes[g[3]];
+    let tIn = 1e9, tOut = 1e9;
+    for (const c of cars) {
+      if (c.s >= c.r.stopS) continue;              // queue members only
+      if (c.r === rIn || c.r === rInL) tIn = Math.min(tIn, c.s);
+      else if (c.r === rOut || c.r === rOutR) tOut = Math.min(tOut, c.s);
+    }
+    tIn = Math.min(tIn, 1e9); tOut = Math.min(tOut, 1e9);
+    for (let lane = 0; lane < 2; lane++) {
+      if (Math.random() > SPAWN_BASE * densMul * h) continue;
+      const roll = Math.random();
+      let man = lane === 0 ? (roll < 0.10 ? 'L' : 'T') : (roll < 0.22 ? 'R' : 'T');
+      let ln = lane;
+      const tail = ln === 0 ? tIn : tOut;
+      if (tail < 260) {           // queue reaches road entry: driver picks the other lane and goes straight
+        if ((ln === 0 ? tOut : tIn) < 260) continue;
+        ln = 1 - ln; man = 'T';
+      }
+      const idx = ln === 0 ? (man === 'L' ? g[1] : g[0]) : (man === 'R' ? g[3] : g[2]);
+      const p1 = routes[ln === 0 ? g[0] : g[2]], p2 = routes[ln === 0 ? g[1] : g[3]];
+      let clear = true;
+      for (const c of cars) if ((c.r === p1 || c.r === p2) && c.s < 80) { clear = false; break; }
+      if (!clear) continue;
+      cars.push(mkCar(routes[idx]));
+    }
+  }
+}
+function spawnEmergency() {
+  if (emerg) return;
+  const a = ri(4);
+  const rt = routes[inflows[a][0]];
+  const c = mkCar(rt);
+  c.emerg = true; c.L = 34; c.col = '#eef1f6'; c.v = VMAX;
+  cars.push(c); emerg = c;
+}
+
+/* ============ pedestrians ============ */
+function trySpawnPeds(h) {
+  if (peds.length > 44) return;
+  for (let g = 0; g < 4; g++) {
+    if (walkGrp(g) === 'dont' || Math.random() > 0.8 * h) continue;
+    const cw = CWS[g * 2 + ri(2)];
+    const inward = Math.random() < 0.5 ? -1 : 1;
+    if (cw.ax === 'v') {
+      peds.push({ x: cw.ln + rand(-5, 5), y: inward < 0 ? R + 8 : -R - 8,
+        tx: cw.ln + rand(-5, 5), ty: inward < 0 ? -R - 8 : R + 8, ax: 'v' });
+    } else {
+      peds.push({ x: inward < 0 ? R + 8 : -R - 8, y: cw.ln + rand(-5, 5),
+        tx: inward < 0 ? -R - 8 : R + 8, ty: cw.ln + rand(-5, 5), ax: 'h' });
+    }
+  }
+}
+
+/* ============ simulation step ============ */
+const IDM = { a: 34, b: 52, d0: 8, T: 0.95 };
+const claim = new Map(), fut = new Map(), gcells = new Map();
+const bkt = v => (v + 2048) >> 7;
+const gkey = (x, y) => bkt(x) + ',' + bkt(y);
+
+function step(h) {
+  simT += h;
+  /* lights */
+  lights.t += h;
+  if (lights.t >= phaseDur()) { lights.t = 0; lights.i = (lights.i + 1) % SEQ.length; }
+  trySpawn(h); trySpawnPeds(h);
+
+  /* positions + headings + spatial hash */
+  gcells.clear();
+  for (const c of cars) {
+    const p = posAt(c.r, c.s), q = posAt(c.r, Math.max(0, c.s - 9));
+    c.px = p.x; c.py = p.y;
+    const d = Math.hypot(p.x - q.x, p.y - q.y) || 1;
+    c.hx = (p.x - q.x) / d; c.hy = (p.y - q.y) / d;
+    const k = gkey(p.x, p.y);
+    let arr = gcells.get(k); if (!arr) { arr = []; gcells.set(k, arr); }
+    arr.push(c);
+  }
+
+  /* emergency proximity -> pull-aside target (right side of own heading) */
+  for (const c of cars) {
+    c.dodgeT = 0;
+    if (emerg && c !== emerg) {
+      const rx = c.px - emerg.px, ry = c.py - emerg.py;
+      const alongE = rx * emerg.hx + ry * emerg.hy;      // how far ahead of the siren
+      const dd = Math.hypot(rx, ry);
+      if (dd < 260 && alongE > -c.L * 0.6 && c.s < c.r.stopS - 6 &&
+          Math.abs(c.hx * emerg.hx + c.hy * emerg.hy) > 0.85)
+        c.dodgeT = (c.r.man === 'T' || c.r.man === 'L') ? 16 : 10;
+    }
+    c.dodge += (c.dodgeT - c.dodge) * Math.min(1, 5.5 * h);
+  }
+
+  /* pedestrians */
+  const cwBusy = new Set();
+  for (let i = peds.length - 1; i >= 0; i--) {
+    const p = peds[i];
+    const dx = p.tx - p.x, dy = p.ty - p.y, dd = Math.hypot(dx, dy);
+    if (dd < 1) { peds.splice(i, 1); continue; }
+    const mv = Math.min(17 * h, dd);
+    p.x += dx / dd * mv; p.y += dy / dd * mv;
+    for (let j = 0; j < CWS.length; j++) {
+      const w = CWS[j];
+      if (p.x >= w.x0 - 3 && p.x <= w.x1 + 3 && p.y >= w.y0 - 3 && p.y <= w.y1 + 3) cwBusy.add(j);
+    }
+  }
+
+  /* leaders (heading-aware, cross-route merge safe) + ped blockers */
+  for (const c of cars) {
+    const rt = c.r;
+    c.lead = null; c.leadG = 1e9;
+    const ix0 = bkt(c.px - 132), ix1 = bkt(c.px + 132),
+          iy0 = bkt(c.py - 132), iy1 = bkt(c.py + 132);
+    for (let ix = ix0; ix <= ix1; ix++) for (let iy = iy0; iy <= iy1; iy++) {
+      const arr = gcells.get(ix + ',' + iy); if (!arr) continue;
+      for (const d of arr) {
+        if (d === c || d.done) continue;
+        if (d.hx * c.hx + d.hy * c.hy < 0.85) continue;
+        const ex = (d.px - d.hy * d.dodge) - (c.px - c.hy * c.dodge);
+        const ey = (d.py + d.hx * d.dodge) - (c.py + c.hx * c.dodge);
+        const along = ex * c.hx + ey * c.hy;
+        if (along < 0 || along > 130) continue;
+        const lat = Math.abs(ex * c.hy - ey * c.hx);
+        if (lat > 16) continue;
+        const g = along - d.L;
+        if (g < c.leadG && g > -d.L) { c.leadG = g; c.lead = d; }
+      }
+    }
+    c.blk = null;
+    for (const b of rt.bl) {
+      if (b.s > c.s - 4 && cwBusy.has(CWS.indexOf(b.cw))) { c.blk = b.s - 3; break; }
+    }
+  }
+
+  /* intersection reservation, rebuilt each frame from physical car bodies only.
+     Rules (deadlock-free: the deepest car in the box always finds its cells free
+     and drains first, then the chain behind it follows):
+       - Cells a car's body covers are claimed this frame.
+       - A car still outside the box may cross the stop line only when its
+         signal allows it AND every box cell of its path is currently unclaimed.
+       - A car inside the box holds at the boundary of the first claimed cell.
+     Same-lane spacing is handled by the IDM leader model below. */
+  claim.clear(); fut.clear();
+  for (const c of cars) {
+    c.body = [];
+    const sRear = Math.max(0, c.s - c.L);
+    for (let s = sRear; s <= c.s + 0.01; s += 6) {
+      const p = posAt(c.r, s);
+      if (Math.abs(p.x) < R && Math.abs(p.y) < R) {
+        const k = keyCell(p.x, p.y);
+        if (!c.body.includes(k)) c.body.push(k);
+      }
+    }
+    for (const k of c.body) claim.set(k, c);
+  }
+  cars.sort((a, b) => (b === emerg) - (a === emerg) || b.s - a.s);
+  for (const c of cars) {
+    const rt = c.r;
+    const mine = cl => {
+      const o = claim.get(cl.key) || fut.get(cl.key);
+      if (o === undefined || o === c) return false;
+      if (c.emerg && o.dodge > 12) return false;              // pulled aside for us
+      if (c.emerg && fut.get(cl.key) && !claim.get(cl.key)) return false; // preempt future claims
+      if (c.body.length && o === emerg && fut.get(cl.key)) return false; // clear out of its way
+      return true;
+    };
+    if (c.body.length || c.s >= rt.stopS - 0.5) {             // committed / inside
+      let b = null;
+      for (const cl of rt.cells) if (cl.s > c.s - 1) { if (mine(cl)) { b = cl; break; } }
+      if (!b) for (const cl of rt.cells) if (cl.s > c.s - 1) { fut.set(cl.key, c); break; }
+      c.resv = b ? { s: Math.max(b.s - 4, rt.stopS - 0.5) } : null;
+      continue;
+    }
+    if (c.emerg) { c.resv = null; continue; }
+    const st = routeState(rt);
+    let permitted = rt.man === 'R' || st === 'green';
+    if (!permitted && st === 'yellow' &&
+        c.s > rt.stopS - (c.v * c.v) / (2 * IDM.b) - 6) permitted = true;
+    if (!permitted) { c.resv = { s: rt.stopS - 0.5 }; continue; }
+    const pathFree = rt.cells.every(cl => cl.s <= c.s - 1 || !mine(cl));
+    c.resv = pathFree ? null : { s: rt.stopS - 0.5 };
+  }
+
+  /* physics */
+  for (const c of cars) {
+    const rt = c.r;
+    let vmax = VMAX * (0.88 + (c.id % 7) * 0.022);
+    if (rt.man === 'R') vmax = Math.min(vmax, 50);
+    if (rt.man === 'L') vmax = Math.min(vmax, 56);
+    if (c.emerg) vmax = VMAX * 1.3;
+    if (c.dodge > 5) vmax = Math.min(vmax, 46);
+
+    let limit = Infinity, leadMode = false;
+    if (c.emerg) {
+      if (c.resv) limit = c.resv.s;
+      if (c.blk !== null) limit = Math.min(limit, c.blk);  // emergency still avoids peds in box
+      // hard physical avoidance of any car that did not pull aside in time
+      const ix0 = bkt(c.px - 90), ix1 = bkt(c.px + 90),
+            iy0 = bkt(c.py - 90), iy1 = bkt(c.py + 90);
+      for (let ix = ix0; ix <= ix1; ix++) for (let iy = iy0; iy <= iy1; iy++) {
+        const arr = gcells.get(ix + ',' + iy); if (!arr) continue;
+        for (const d of arr) {
+          if (d === c || d.dodge > 12) continue;
+          const ex = (d.px - d.hy * d.dodge) - (c.px - c.hy * c.dodge);
+          const ey = (d.py + d.hx * d.dodge) - (c.py + c.hx * c.dodge);
+          const along = ex * c.hx + ey * c.hy, lat = Math.abs(ex * c.hy - ey * c.hx);
+          if (lat > 15 + d.L * 0.35 || along < -d.L * 0.6 || along > d.L * 1.5 + 80) continue;
+          const dotp = Math.abs(d.hx * c.hx + d.hy * c.hy);
+          const center = along - d.L * 0.5 * dotp;                // leader centre on my axis
+          const half = (d.L * dotp + 13 * (1 - dotp)) * 0.5;      // its half-extent there
+          const g = center - half - 5;                            // bumper-to-obstacle gap
+          if (g < limit - c.s) limit = c.s + Math.max(-1, g - 2);
+        }
+      }
+    } else {
+      if (c.resv) limit = Math.min(limit, c.resv.s);
+      if (c.blk !== null) limit = Math.min(limit, c.blk);
+      if (c.lead) {                                   // brake for any leader (incl. emergency)
+        const gl = c.s + Math.max(-1, c.leadG - 2);
+        if (gl <= limit + 1) { if (gl < limit) { limit = gl; } leadMode = true; }
+      }
+    }
+    const ds = Math.max(1, limit - c.s);
+    let sStar;
+    if (leadMode && c.lead) {
+      const dv = Math.max(0, c.v - c.lead.v);
+      sStar = IDM.d0 + Math.max(0, c.v * IDM.T + c.v * dv / (2 * Math.sqrt(IDM.a * IDM.b)));
+    } else {
+      sStar = IDM.d0 + Math.max(0, c.v * IDM.T * 0.4);
+    }
+    const acc = IDM.a * (1 - Math.pow(c.v / vmax, 4) - Math.pow(sStar / ds, 2));
+    c.brake = acc < -8;
+    c.v = Math.max(0, c.v + acc * h);
+    let ns = c.s + c.v * h;
+    if (ns > limit) { ns = limit; c.v = Math.max(0, Math.min(c.v, (limit - c.s) / h)); }
+    c.s = ns;
+
+    if (c.s < rt.stopS - 1 && c.v < 7 && c.s > 2) {
+      if (c.waitT === null) c.waitT = simT;
+      c.rage = simT - c.waitT;
+      if (c.rage > 90) { c.done = true; c.rageQuit = true; }
+    } else if (c.v >= 7 && c.waitT !== null) {
+      waitSum += simT - c.waitT; waitN++; c.waitT = null;
+    }
+    if (c.s >= rt.len - 4) { passed++; c.done = true; }
+  }
+  for (let i = cars.length - 1; i >= 0; i--) {
+    const c = cars[i];
+    if (c.done) {
+      if (c.rageQuit) quitN++;
+      if (c.waitT !== null) { waitSum += simT - c.waitT; waitN++; }
+      if (c === emerg) emerg = null;
+      cars.splice(i, 1);
+    }
+  }
+}
+
+/* ============ rendering ============ */
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1, scale = 1, night = 0, densMul = 1;
+function resize() {
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  W = innerWidth; H = innerHeight;
+  cv.width = W * DPR; cv.height = H * DPR;
+  scale = clamp(Math.min(W, H) / 660, 0.52, 1.7);
+}
+addEventListener('resize', resize); resize();
+
+function mixNight() {
+  const t = ((simT + 20) % 100) / 100;
+  if (t < 0.08) return 1 - t / 0.08;
+  if (t < 0.45) return 0;
+  if (t < 0.55) return (t - 0.45) / 0.10;
+  return 1;
+}
+const lerpC = (a, b, t) => [a[0] + (b[0] - a[0]) * t | 0, a[1] + (b[1] - a[1]) * t | 0, a[2] + (b[2] - a[2]) * t | 0];
+const col = (base, dk, t) => `rgb(${lerpC(base, dk, t).join(',')})`;
+
+const LAMPS = [];
+for (const s of [-1, 1]) for (const m of [-1, 1]) for (const d of [150, 330, 520, 710]) {
+  LAMPS.push([d * m, s * (R + 9)]);
+  LAMPS.push([s * (R + 9), d * m]);
+}
+const PSPOS = [[-71, -R - 13], [71, -R - 13], [-R - 13, -71], [-R - 13, 71]];
+
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+/* ============ static-scene cache ============ */
+let bgCv = null, bgQ = -1, bgS = 0;
+function drawStatic(x, t) {
+  /* world -> this ctx: caller already translates so (0,0)=centre, scale=BGM */
+  x.fillStyle = col([92, 112, 88], [13, 17, 25], t);
+  x.fillRect(-F, -F, F * 2, F * 2);
+  function bldg(bx, by, bw, bh, seed) {
+    x.fillStyle = col([150, 140, 132], [24, 28, 40], t);
+    x.fillRect(bx, by, bw, bh);
+    x.fillStyle = 'rgba(0,0,0,.16)'; x.fillRect(bx + 5, by + 5, bw - 10, bh - 10);
+    x.fillStyle = col([162, 152, 142], [34, 40, 54], t);
+    x.fillRect(bx + 9, by + 9, bw - 18, bh - 18);
+    if (t > 0.28) {
+      for (let i = 0; i < 40; i++) {
+        const h = (Math.imul(i + seed, 2654435761) >>> 0);
+        if (h % 5 < 2) continue;
+        const cw = Math.max(6, (bw - 26) / 4), ch = Math.max(6, (bh - 26) / 4);
+        x.fillStyle = `rgba(255,${200 + (h % 40)},120,${(t - 0.28) * 1.4})`;
+        x.fillRect(bx + 13 + (h % 4) * cw, by + 13 + ((h >> 3) % 4) * ch, cw * 0.55, ch * 0.5);
+      }
+    }
+  }
+  const B0 = R + 16, GAP = 10, WD = 150;
+  for (const sx of [-1, 1]) for (const sy of [-1, 1]) {
+    const bx = sx > 0 ? B0 : -B0 - WD, by = sy > 0 ? B0 : -B0 - WD;
+    bldg(bx, by, WD, WD, (sx > 0 ? 1 : 0) * 100 + (sy > 0 ? 1 : 0) * 10);
+  }
+  for (let k = 1; k <= 3; k++) {
+    const off = B0 + k * (WD + GAP);
+    for (const sx of [-1, 1]) {
+      bldg(sx * off + (sx > 0 ? 0 : -60), B0, 60, WD, k * 7 + 3);
+      bldg(sx * off + (sx > 0 ? 0 : -60), -B0 - WD, 60, WD, k * 13 + 5);
+      bldg(B0, sx * off + (sx > 0 ? 0 : -60), WD, 60, k * 17 + 1);
+      bldg(-B0 - WD, sx * off + (sx > 0 ? 0 : -60), WD, 60, k * 23 + 9);
+    }
+  }
+  x.fillStyle = col([170, 170, 162], [42, 46, 56], t);
+  x.fillRect(-F, R + 1, F * 2, 14); x.fillRect(-F, -R - 15, F * 2, 14);
+  x.fillRect(R + 1, -F, 14, F * 2); x.fillRect(-R - 15, -F, 14, F * 2);
+  x.fillStyle = col([86, 90, 97], [29, 32, 39], t);
+  x.fillRect(-F, -R, F * 2, R * 2);
+  x.fillRect(-R, -F, R * 2, F * 2);
+  x.strokeStyle = col([212, 178, 60], [86, 72, 30], t); x.lineWidth = 2.4;
+  for (const o of [-2.5, 2.5]) {
+    x.beginPath();
+    x.moveTo(-F, o); x.lineTo(-R - 2, o); x.moveTo(R + 2, o); x.lineTo(F, o);
+    x.moveTo(o, -F); x.lineTo(o, -R - 2); x.moveTo(o, R + 2); x.lineTo(o, F);
+    x.stroke();
+  }
+  x.strokeStyle = col([238, 238, 238], [96, 102, 116], t); x.lineWidth = 2;
+  x.setLineDash([14, 18]);
+  for (const o of [15, 45, -15, -45]) {
+    x.beginPath();
+    x.moveTo(-F, o); x.lineTo(-R - 2, o); x.moveTo(R + 2, o); x.lineTo(F, o);
+    x.moveTo(o, -F); x.lineTo(o, -R - 2); x.moveTo(o, R + 2); x.lineTo(o, F);
+    x.stroke();
+  }
+  x.setLineDash([]);
+  x.strokeStyle = col([242, 242, 242], [128, 134, 148], t); x.lineWidth = 4;
+  x.beginPath();
+  x.moveTo(-STOP, 0); x.lineTo(-STOP, R);
+  x.moveTo(STOP, -R); x.lineTo(STOP, 0);
+  x.moveTo(0, STOP); x.lineTo(R, STOP);
+  x.moveTo(-R, -STOP); x.lineTo(0, -STOP);
+  x.stroke();
+  x.fillStyle = col([242, 242, 238], [130, 135, 150], t);
+  for (const w of CWS) {
+    if (w.ax === 'v') for (let y = w.y0 + 4; y < w.y1 - 8; y += 11)
+      x.fillRect(w.x0 + 1, y, w.x1 - w.x0 - 2, 6);
+    else for (let xq = w.x0 + 4; xq < w.x1 - 8; xq += 11)
+      x.fillRect(xq, w.y0 + 1, 6, w.y1 - w.y0 - 2);
+  }
+  if (t > 0.12) {
+    x.globalCompositeOperation = 'lighter';
+    for (const l of LAMPS) {
+      if (Math.abs(l[0]) > F - 80 || Math.abs(l[1]) > F - 80) continue;
+      const g = x.createRadialGradient(l[0], l[1], 4, l[0], l[1], 90);
+      g.addColorStop(0, `rgba(255,190,110,${0.16 * t})`); g.addColorStop(1, 'rgba(255,190,110,0)');
+      x.fillStyle = g; x.fillRect(l[0] - 90, l[1] - 90, 180, 180);
+    }
+    x.globalCompositeOperation = 'source-over';
+  }
+  for (const l of LAMPS) {
+    if (Math.abs(l[0]) > F - 80 || Math.abs(l[1]) > F - 80) continue;
+    x.fillStyle = '#43474f'; x.beginPath(); x.arc(l[0], l[1], 3, 0, TAU); x.fill();
+    if (t > 0.12) {
+      x.fillStyle = `rgba(255,222,150,${0.4 + 0.6 * t})`;
+      x.beginPath(); x.arc(l[0], l[1], 2.2, 0, TAU); x.fill();
+    }
+  }
+}
+function ensureBG(t) {
+  const q = Math.round(t * 12);
+  const m = clamp(Math.ceil(scale * DPR), 1, 2);
+  if (bgCv && bgQ === q && bgS === m) return;
+  if (!bgCv) bgCv = document.createElement('canvas');
+  bgCv.width = 2 * F * m; bgCv.height = 2 * F * m;
+  const x = bgCv.getContext('2d');
+  x.setTransform(m, 0, 0, m, F * m, F * m);
+  drawStatic(x, q / 12);
+  bgQ = q; bgS = m;
+}
+
+function draw() {
+  const t = night;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.fillStyle = col([92, 112, 88], [13, 17, 25], t);
+  ctx.fillRect(0, 0, W, H);
+  ctx.translate(W / 2, H / 2); ctx.scale(scale, scale);
+  ensureBG(t);
+  ctx.drawImage(bgCv, -F, -F, F * 2, F * 2);
+  /* pedestrian signals */
+  for (let g = 0; g < 4; g++) {
+    const w = walkGrp(g), p = PSPOS[g];
+    ctx.fillStyle = '#12151b'; rr(p[0] - 4.5, p[1] - 7, 9, 14, 2); ctx.fill();
+    ctx.fillStyle = w === 'walk' ? '#46e06a' : w === 'clr' ? '#e8d44a' : '#e85a4a';
+    ctx.beginPath(); ctx.arc(p[0], p[1], 2.8, 0, TAU); ctx.fill();
+  }
+  /* traffic light heads: arrow = protected left green (aa points the left direction of inbound traffic) */
+  lampBox(-R - 10, R + 10, lampState(1), Math.PI / 2);    // west mouth, eastbound: left = north
+  lampBox(R + 10, -R - 10, lampState(1), -Math.PI / 2);   // east mouth, westbound: left = south
+  lampBox(R + 10, R + 10, lampState(0), 0);               // south mouth, northbound: left = west
+  lampBox(-R - 10, -R - 10, lampState(0), Math.PI);       // north mouth, southbound: left = east
+
+  for (const c of cars) drawCar(c, t);
+
+  for (const p of peds) {
+    ctx.fillStyle = 'rgba(0,0,0,.28)';
+    ctx.beginPath(); ctx.ellipse(p.x + 1, p.y + 1.6, 4.2, 3.2, 0, 0, TAU); ctx.fill();
+    ctx.fillStyle = col([62, 74, 92], [216, 206, 196], t);
+    ctx.beginPath(); ctx.arc(p.x, p.y, 3.4, 0, TAU); ctx.fill();
+    ctx.fillStyle = col([38, 44, 56], [244, 228, 206], t);
+    ctx.beginPath(); ctx.arc(p.x, p.y, 1.8, 0, TAU); ctx.fill();
+  }
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+
+function lampBox(x, y, st, aa) {
+  ctx.fillStyle = '#0d1117'; rr(x - 5, y - 17, 10, 34, 2); ctx.fill();
+  const redOn = st === 'red' || st === 'arrow';
+  const rows = [['#ff4646', redOn], ['#ffbb33', st === 'yellow'], ['#3fdf63', st === 'green']];
+  for (let i = 0; i < 3; i++) {
+    ctx.fillStyle = rows[i][1] ? rows[i][0] : '#242c37';
+    ctx.beginPath(); ctx.arc(x, y - 12 + i * 8, 2.9, 0, TAU); ctx.fill();
+    if (rows[i][1]) {
+      ctx.save(); ctx.globalAlpha = 0.3; ctx.fillStyle = rows[i][0];
+      ctx.beginPath(); ctx.arc(x, y - 12 + i * 8, 6.5, 0, TAU); ctx.fill(); ctx.restore();
+    }
+  }
+  if (st === 'arrow') {
+    ctx.save(); ctx.translate(x, y + 12.5); ctx.rotate(aa);
+    ctx.fillStyle = '#3fdf63';
+    ctx.beginPath(); ctx.moveTo(-3.6, 0); ctx.lineTo(-0.4, -2.6); ctx.lineTo(-0.4, -1);
+    ctx.lineTo(3.4, -1); ctx.lineTo(3.4, 1); ctx.lineTo(-0.4, 1); ctx.lineTo(-0.4, 2.6);
+    ctx.closePath(); ctx.fill();
+    ctx.globalAlpha = 0.35; ctx.beginPath(); ctx.arc(0, 0, 6.5, 0, TAU); ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawCar(c, t) {
+  const rt = c.r;
+  const fx = -c.hy, fy = c.hx;                    // right vector of heading
+  const px = c.px + fx * c.dodge, py = c.py + fy * c.dodge;
+  const a = Math.atan2(c.hy, c.hx);
+  const hw = W / 2 / scale + 40, hh = H / 2 / scale + 40;
+  if (px > hw || px < -hw || py > hh || py < -hh) return;
+  ctx.save(); ctx.translate(px, py); ctx.rotate(a);
+  const L = c.L, wd = CARW;
+  ctx.fillStyle = 'rgba(0,0,0,.30)'; rr(-L / 2 + 1.5, -wd / 2 + 2, L, wd, 3.5); ctx.fill();
+  ctx.fillStyle = c.emerg ? '#eef1f6' : c.col; rr(-L / 2, -wd / 2, L, wd, 3.5); ctx.fill();
+  ctx.fillStyle = 'rgba(18,24,32,.55)'; rr(-L / 2 + L * 0.24, -wd / 2 + 2.4, L * 0.4, wd - 4.8, 2.5); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,.10)'; ctx.fillRect(-L / 2 + L * 0.24, -wd / 2 + 2.4, L * 0.4, 1.6);
+  const lightsOn = t > 0.22;
+  if (c.brake || lightsOn) {
+    ctx.fillStyle = c.brake ? '#ff4136' : '#a4241d';
+    ctx.fillRect(-L / 2 - 0.6, -wd / 2 + 2, 2.2, 3.2);
+    ctx.fillRect(-L / 2 - 0.6, wd / 2 - 5.2, 2.2, 3.2);
+  }
+  if (lightsOn) {
+    ctx.fillStyle = '#fff6d8';
+    ctx.fillRect(L / 2 - 1.4, -wd / 2 + 2, 2, 3.2);
+    ctx.fillRect(L / 2 - 1.4, wd / 2 - 5.2, 2, 3.2);
+    if (!c.emerg && W > 760) {
+      const g = ctx.createLinearGradient(L / 2, 0, L / 2 + 62, 0);
+      g.addColorStop(0, `rgba(255,244,205,${0.18 * t})`); g.addColorStop(1, 'rgba(255,244,205,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.moveTo(L / 2, -wd / 2 + 1); ctx.lineTo(L / 2 + 62, -wd / 2 - 12);
+      ctx.lineTo(L / 2 + 62, wd / 2 + 12); ctx.lineTo(L / 2, wd / 2 - 1); ctx.closePath(); ctx.fill();
+    }
+  }
+  if (c.blink && Math.sin(simT * 9 + c.id) > 0) {
+    ctx.fillStyle = '#ffb020';
+    const ly = c.blink === 'l' ? -wd / 2 + 1 : wd / 2 - 3.6;
+    ctx.fillRect(L / 2 - 2.2, ly, 2.6, 2.6); ctx.fillRect(-L / 2 - 0.4, ly, 2.6, 2.6);
+  }
+  if (c.emerg) {
+    ctx.fillStyle = '#d92323'; ctx.fillRect(-2.5, -wd / 2, 5, wd);
+    const bp = Math.sin(simT * 14) > 0;
+    ctx.fillStyle = bp ? '#ff2d2d' : '#0c0f14'; rr(-7, -wd / 2 + 1.8, 5.5, 4, 1.2); ctx.fill();
+    ctx.fillStyle = bp ? '#0c0f14' : '#2d6bff'; rr(1.5, -wd / 2 + 1.8, 5.5, 4, 1.2); ctx.fill();
+    ctx.save(); ctx.rotate(-a);
+    const g = ctx.createRadialGradient(0, 0, 3, 0, 0, 42);
+    g.addColorStop(0, bp ? 'rgba(255,45,45,.32)' : 'rgba(45,90,255,.32)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(0, 0, 42, 0, TAU); ctx.fill(); ctx.restore();
+  }
+  ctx.restore();
+}
+
+/* ============ stats / UI ============ */
+const el = id => document.getElementById(id);
+let fps = 0, frames = 0, fpsT = 0;
+function updStats() {
+  el('sPassed').textContent = passed;
+  el('sAlive').textContent = cars.length;
+  el('sQuit').textContent = quitN;
+  el('sPeds').textContent = peds.length;
+  el('sWait').textContent = (waitN ? waitSum / waitN : 0).toFixed(1) + ' s';
+  const q = [0, 0, 0, 0];
+  for (const c of cars) if (c.v < 7 && c.s > 2 && c.s < c.r.stopS - 1) q[c.r.ai]++;
+  for (let i = 0; i < 4; i++) el('q' + i).textContent = q[i];
+  const rem = Math.max(0, (phaseDur() - lights.t)) | 0;
+  const [k, a] = SEQ[lights.i];
+  const ph = k === 'L' ? (a === 0 ? 'NS' : 'EW') + ' protected left' : k === 'G' ? (a === 0 ? 'NS' : 'EW') + ' green' : k === 'Y' ? (a === 0 ? 'NS' : 'EW') + ' yellow' : 'all-red';
+  el('sPhase').innerHTML = `Signal: <b style="color:#ffd479">${ph}</b> ${k !== 'A' ? '(' + rem + 's)' : ''} &nbsp;${fps} fps`;
+}
+
+let paused = false, speed = 1;
+const SPD = [1, 2, 4, 0.5]; let spdI = 0;
+el('spd').onclick = () => { spdI = (spdI + 1) % SPD.length; speed = SPD[spdI]; el('spd').textContent = 'Speed ' + speed + '\u00d7'; };
+el('pause').onclick = () => { paused = !paused; el('pause').innerHTML = paused ? '&#9654; Run' : '&#10074;&#10074; Pause'; };
+el('emerg').onclick = () => spawnEmergency();
+el('dens').oninput = e => { densMul = +e.target.value; el('densV').textContent = densMul.toFixed(1) + '\u00d7'; };
+addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); el('pause').click(); }
+  if (e.key === 'e' || e.key === 'E') spawnEmergency();
+});
+
+/* ============ main loop ============ */
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dtr = Math.min(0.05, (now - last) / 1000); last = now;
+  frames++; fpsT += dtr; if (fpsT >= 0.5) { fps = Math.round(frames / fpsT); frames = 0; fpsT = 0; }
+  night = mixNight();
+  if (!paused) {
+    let rem = dtr * speed;
+    const h = 1 / 60;
+    while (rem > 1e-4) { const s = Math.min(h, rem); step(s); rem -= s; }
+  }
+  draw(); updStats();
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
