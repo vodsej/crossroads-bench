@@ -1,0 +1,446 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+<title>Crossroads — City Traffic Simulation</title>
+<style>
+  :root { --bg:#0d141d; --panel:rgba(16,25,36,.86); --line:rgba(255,255,255,.1); --text:#eef4fb; --muted:#91a4b8; --accent:#38bdf8; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; width:100%; height:100%; overflow:hidden; background:var(--bg); color:var(--text); font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
+  canvas { display:block; width:100vw; height:100vh; touch-action:none; }
+  .panel { position:fixed; background:var(--panel); border:1px solid var(--line); backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); border-radius:16px; box-shadow:0 12px 36px rgba(0,0,0,.32); }
+  #controls { top:18px; left:18px; width:300px; padding:16px; }
+  .brand { display:flex; align-items:center; justify-content:space-between; margin-bottom:14px; }
+  .brand h1 { margin:0; font-size:17px; letter-spacing:.02em; font-weight:750; }
+  .live { font-size:10px; font-weight:700; letter-spacing:.12em; color:#4ade80; display:flex; align-items:center; gap:6px; }
+  .dot { width:7px; height:7px; border-radius:50%; background:#4ade80; box-shadow:0 0 10px #4ade80; }
+  .row { margin:11px 0; }
+  .label { display:flex; justify-content:space-between; font-size:12px; color:var(--muted); margin-bottom:6px; }
+  .label b { color:var(--text); font-variant-numeric:tabular-nums; }
+  input[type=range] { width:100%; accent-color:var(--accent); height:4px; cursor:pointer; }
+  .btns { display:grid; grid-template-columns:1fr 1.35fr; gap:8px; margin-top:13px; }
+  button { border:1px solid var(--line); background:rgba(255,255,255,.07); color:var(--text); border-radius:10px; padding:10px 8px; font-weight:650; font-size:12px; cursor:pointer; transition:.15s; }
+  button:hover { background:rgba(255,255,255,.14); }
+  button:active { transform:translateY(1px); }
+  #emergency { background:rgba(239,68,68,.18); border-color:rgba(239,68,68,.4); color:#fecaca; }
+  #emergency:hover { background:rgba(239,68,68,.3); }
+  .cycle { margin-top:13px; padding-top:12px; border-top:1px solid var(--line); font-size:11px; color:var(--muted); display:flex; justify-content:space-between; align-items:center; }
+  .phase-pill { color:#e2e8f0; background:rgba(56,189,248,.12); padding:4px 8px; border-radius:20px; font-weight:600; }
+  #stats { top:18px; right:18px; width:252px; padding:14px 16px; }
+  #stats h2 { font-size:11px; letter-spacing:.12em; text-transform:uppercase; color:var(--muted); margin:0 0 10px; }
+  .big-stats { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:12px; }
+  .metric { background:rgba(255,255,255,.045); border-radius:10px; padding:9px 10px; }
+  .metric span { display:block; font-size:10px; color:var(--muted); }
+  .metric strong { font-size:20px; font-variant-numeric:tabular-nums; }
+  .qhead,.qrow { display:grid; grid-template-columns:1fr 38px 62px; font-size:11px; align-items:center; padding:4px 0; }
+  .qhead { color:var(--muted); font-size:10px; border-bottom:1px solid var(--line); padding-bottom:6px; }
+  .qrow b { text-align:right; font-variant-numeric:tabular-nums; }
+  .qbar { height:4px; background:rgba(255,255,255,.09); border-radius:4px; overflow:hidden; }
+  .qbar i { display:block; height:100%; background:var(--accent); border-radius:4px; transition:width .3s; }
+  #legend { position:fixed; bottom:14px; left:50%; transform:translateX(-50%); font-size:11px; color:rgba(230,240,250,.68); background:rgba(10,16,24,.55); padding:7px 14px; border-radius:20px; pointer-events:none; white-space:nowrap; }
+  @media (max-width:700px) {
+    #controls { top:8px; left:8px; right:8px; width:auto; padding:10px 12px; border-radius:13px; }
+    .brand { margin-bottom:4px; } .brand h1 { font-size:14px; }
+    .row { margin:6px 0; } .label { margin-bottom:2px; font-size:11px; }
+    .btns { margin-top:7px; } button { padding:7px 5px; }
+    .cycle { margin-top:7px; padding-top:7px; }
+    #stats { top:auto; bottom:8px; left:8px; right:8px; width:auto; padding:8px 11px; }
+    #stats h2 { display:none; } .big-stats { margin-bottom:4px; gap:6px; }
+    .metric { padding:4px 8px; display:flex; justify-content:space-between; align-items:center; }
+    .metric strong { font-size:15px; }
+    .qhead { display:none; } .qrow { grid-template-columns:1fr 30px 54px; padding:1px 0; font-size:10px; }
+    #legend { display:none; }
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="controls" class="panel">
+  <div class="brand"><h1>Crossroads</h1><div class="live"><i class="dot" id="liveDot"></i><span id="liveText">LIVE</span></div></div>
+  <div class="row"><div class="label"><span>Traffic density</span><b id="densityVal">55%</b></div><input id="density" type="range" min="5" max="100" value="55"></div>
+  <div class="row"><div class="label"><span>Simulation speed</span><b id="speedVal">1.0×</b></div><input id="speed" type="range" min="0.5" max="4" step="0.5" value="1"></div>
+  <div class="btns"><button id="pause">Pause</button><button id="emergency">🚑 Emergency</button></div>
+  <div class="cycle"><span>Signal phase</span><span class="phase-pill" id="phaseText">East–West flow</span></div>
+</div>
+<div id="stats" class="panel">
+  <h2>Live telemetry</h2>
+  <div class="big-stats"><div class="metric"><span>Cars passed</span><strong id="passed">0</strong></div><div class="metric"><span>Avg wait</span><strong id="wait">0.0s</strong></div></div>
+  <div class="qhead"><span>Direction</span><span style="text-align:right">Queue</span><span></span></div>
+  <div id="queues"></div>
+</div>
+<div id="legend">Protected left turns · Yielding right turns · Night headlights · Click Emergency to dispatch priority unit</div>
+<script>
+(() => {
+const canvas = document.getElementById('c'), ctx = canvas.getContext('2d');
+const W_ROAD = 72, LANE_IN = 19, LANE_OUT = 53, STOP = 112, BOUND = 980;
+const DIRS = ['N','E','S','W'];
+const DNAME = {N:'From North', E:'From East', S:'From South', W:'From West'};
+const PALETTE = ['#e2e8f0','#38bdf8','#f87171','#fbbf24','#a78bfa','#34d399','#94a3b8','#fb923c','#f472b6'];
+const PHASES = [
+  {name:'East–West flow', dur:11, axis:'EW', type:'thru'},
+  {name:'East–West amber', dur:2.5, axis:'EW', type:'yellow'},
+  {name:'East–West protected left', dur:6, axis:'EW', type:'left'},
+  {name:'East–West amber', dur:2.5, axis:'EW', type:'yellow'},
+  {name:'North–South flow', dur:11, axis:'NS', type:'thru'},
+  {name:'North–South amber', dur:2.5, axis:'NS', type:'yellow'},
+  {name:'North–South protected left', dur:6, axis:'NS', type:'left'},
+  {name:'North–South amber', dur:2.5, axis:'NS', type:'yellow'}
+];
+let phaseIdx=0, phaseT=0, simTime=0, dayTime=0.32, density=55, simSpeed=1, paused=false;
+let cars=[], peds=[], particles=[], passed=0, totalWait=0, completedTrips=0, evCooldown=0, evSide=0;
+let vw=innerWidth, vh=innerHeight, dpr=1, scale=1, camX=0, camY=0;
+
+function resize(){ vw=innerWidth; vh=innerHeight; dpr=Math.min(devicePixelRatio||1,2); canvas.width=vw*dpr; canvas.height=vh*dpr;
+  scale=Math.min(vw/(vw<700?440:760), vh/(vw<700?620:720)); camY=vw<700?-6:0; }
+addEventListener('resize',resize); resize();
+
+// Geometry helpers: approach N means travelling from north (+y) heading south.
+// From-side to velocity mapping: from N moves +y; from S moves -y; from E moves -x; from W moves +x.
+function approachVec(from){ return {N:{x:0,y:1}, S:{x:0,y:-1}, E:{x:-1,y:0}, W:{x:1,y:0}}[from]; }
+function lanePoint(from,lane,out=false){
+  // inner lane = 0 (left/straight), outer = 1 (right/straight)
+  const l = lane===0?LANE_IN:LANE_OUT;
+  // right-hand traffic: from N (+y) drives on x=-l; from S (-y) on x=+l; from E (-x) on y=-l; from W (+x) on y=+l
+  if(from==='N') return {x:-l, y:out?BOUND:-BOUND};
+  if(from==='S') return {x:l, y:out?-BOUND:BOUND};
+  if(from==='E') return {x:out?-BOUND:BOUND, y:-l};
+  return {x:out?BOUND:-BOUND, y:l};
+}
+function buildPath(from,lane,turn){
+  const v=approachVec(from), r={x:-v.y,y:v.x}; // right-hand normal
+  const p0=lanePoint(from,lane,false);
+  // Find intersection entry / exit lane points precisely from lateral coordinate
+  const lat = p0.x*r.x+p0.y*r.y;
+  const crossCoord = Math.abs(v.x)>0 ? p0.y : p0.x;
+  const ev = turn==='straight' ? v : turn==='right' ? {x:-v.y,y:v.x} : {x:v.y,y:-v.x};
+  const exitLane = turn==='left'?0:lane===1?1:0;
+  // Endpoint moving outward along ev: position = ev * BOUND + rightOfExit * laneOffset
+  const er={x:-ev.y,y:ev.x};
+  const eLane = exitLane===0?LANE_IN:LANE_OUT;
+  // p0 is at distance BOUND along v, lateral crossCoord
+  const entry={x:p0.x, y:p0.y};
+  const exit={x:ev.x*BOUND + er.x*eLane, y:ev.y*BOUND + er.y*eLane};
+  // Confirm er sign: v from N=(0,1), right=(-1,0) -> lane x negative correct.
+  let c1,c2;
+  if(turn==='straight'){ c1={x:entry.x+v.x*700,y:entry.y+v.y*700}; c2={x:exit.x-ev.x*700,y:exit.y-ev.y*700}; }
+  else {
+    const d1=turn==='right'?150:210, d2=turn==='right'?150:210;
+    c1={x:entry.x+v.x*(BOUND+d1*0.25),y:entry.y+v.y*(BOUND+d1*0.25)};
+    // Better tangent handles anchored at intersection edge crossings
+    const edge=turn==='right'?88:100;
+    const pre={x:v.x*-edge+r.x*lat,y:v.y*-edge+r.y*lat};
+    const post={x:ev.x*edge+er.x*eLane,y:ev.y*edge+er.y*eLane};
+    const h=turn==='right'?38:145;
+    entry.curveStart=pre; exit.curveEnd=post;
+    c1={x:pre.x+v.x*h,y:pre.y+v.y*h}; c2={x:post.x-ev.x*h,y:post.y-ev.y*h};
+  }
+  const pts=[];
+  const pushLine=(a,b,n)=>{for(let i=0;i<n;i++)pts.push({x:a.x+(b.x-a.x)*i/n,y:a.y+(b.y-a.y)*i/n});};
+  const cs=entry.curveStart||entry, ce=exit.curveEnd||exit;
+  pushLine(entry,cs,80);
+  for(let i=0;i<=140;i++){ const t=i/140,u=1-t;
+    pts.push({x:u*u*u*cs.x+3*u*u*t*c1.x+3*u*t*t*c2.x+t*t*t*ce.x, y:u*u*u*cs.y+3*u*u*t*c1.y+3*u*t*t*c2.y+t*t*t*ce.y});
+  }
+  pushLine(ce,exit,80); pts.push(exit);
+  const cum=[0]; for(let i=1;i<pts.length;i++) cum.push(cum[i-1]+Math.hypot(pts[i].x-pts[i-1].x,pts[i].y-pts[i-1].y));
+  const total=cum[cum.length-1];
+  // Stop position: where straight distance along approach axis reaches -STOP
+  let stopS=0, best=1e9; for(let i=0;i<pts.length;i++){ const along=pts[i].x*v.x+pts[i].y*v.y, diff=Math.abs(along+STOP); if(diff<best){best=diff;stopS=cum[i];} }
+  return {pts,cum,total,stopS};
+}
+const PATHS={};
+for(const f of DIRS) for(const l of [0,1]) for(const t of (l===0?['straight','left']:['straight','right'])) PATHS[f+l+t]=buildPath(f,l,t);
+
+function samplePath(path,s){
+  s=Math.max(0,Math.min(path.total,s)); let lo=0,hi=path.cum.length-1;
+  while(hi-lo>1){const m=(lo+hi)>>1; if(path.cum[m]<s)lo=m;else hi=m;}
+  const seg=path.cum[hi]-path.cum[lo]||1, t=(s-path.cum[lo])/seg, a=path.pts[lo],b=path.pts[hi];
+  return {x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t, a:Math.atan2(b.y-a.y,b.x-a.x)};
+}
+function signalState(from,type){
+  const ax=(from==='N'||from==='S')?'NS':'EW', p=PHASES[phaseIdx];
+  if(p.axis!==ax) return 'red';
+  if(type==='left') return p.type==='left'?'green':'red';
+  if(p.type==='thru') return 'green';
+  if(p.type==='yellow') return 'yellow';
+  return 'red';
+}
+function spawnCar(forceEV=false, forcedFrom=null){
+  const from=forcedFrom||DIRS[Math.floor(Math.random()*4)];
+  let lane=Math.random()<0.58?0:1, turn;
+  if(lane===0) turn=Math.random()<0.32?'left':'straight'; else turn=Math.random()<0.35?'right':'straight';
+  const path=PATHS[from+lane+turn], pos=samplePath(path,4);
+  for(const c of cars){ if(Math.hypot(c.x-pos.x,c.y-pos.y)<66) return false; }
+  cars.push({id:Math.random(),from,lane,turn,path,s:4,x:pos.x,y:pos.y,a:pos.a,speed:32,maxSpeed:forceEV?128:82+Math.random()*26,
+    len:forceEV?38:25+Math.random()*5,w:forceEV?18:14+Math.random()*2,color:forceEV?'#f8fafc':PALETTE[Math.floor(Math.random()*PALETTE.length)],
+    wait:0,offset:0,offsetTarget:0,ev:forceEV,blink:Math.random()*6, passedStop:false});
+  return true;
+}
+function spawnPed(){
+  // Crossings on 4 arms: walk across road perpendicular to arm direction.
+  const arm=DIRS[Math.floor(Math.random()*4)], side=Math.random()<0.5?-1:1;
+  const crossPos=96; // crosswalk center from middle
+  let x,y,tx,ty,ax,ay;
+  if(arm==='N'||arm==='S'){ const sy=arm==='N'?-crossPos:crossPos; x=-W_ROAD-14; y=sy+side*8; tx=W_ROAD+14; ty=y; ax=0; ay=arm==='N'?-1:1; }
+  else { const sx=arm==='E'?crossPos:-crossPos; y=-W_ROAD-14; x=sx+side*8; ty=W_ROAD+14; tx=x; ax=arm==='E'?1:-1; ay=0; }
+  const dx=tx-x,dy=ty-y,L=Math.hypot(dx,dy);
+  peds.push({x,y,tx,ty,ux:dx/L,uy:dy/L,prog:0,total:L,speed:27+Math.random()*8,axis:(arm==='N'||arm==='S')?'EW':'NS',active:false,color:PALETTE[Math.floor(Math.random()*PALETTE.length)],side});
+}
+function pedWalk(axis){
+  const p=PHASES[phaseIdx];
+  // Pedestrians walk parallel to thru traffic, stopping during yellow/left-only conflict clearance
+  return p.axis===axis && p.type==='thru' && phaseT < p.dur-1.5;
+}
+function updatePeds(dt){
+  for(let i=peds.length-1;i>=0;i--){ const p=peds[i];
+    if(!p.active){ if(pedWalk(p.axis)){p.active=true;} }
+    else { p.prog+=p.speed*dt; p.x+=p.ux*p.speed*dt; p.y+=p.uy*p.speed*dt; if(p.prog>=p.total){peds.splice(i,1);continue;} }
+  }
+}
+
+function carSignalAllows(c){
+  if(c.ev) return true;
+  const st=signalState(c.from,c.turn);
+  if(st==='green') return true;
+  if(st==='yellow' && c.s > c.path.stopS-42) return true; // too close to stop safely
+  return false;
+}
+function nearStop(c){ return c.s < c.path.stopS+12; }
+function updateCars(dt){
+  evCooldown=Math.max(0,evCooldown-dt);
+  // Sort per path for leader following
+  const byPath={}; for(const c of cars){ const key=c.from+c.lane; (byPath[key]||(byPath[key]=[])).push(c); }
+  for(const k in byPath) byPath[k].sort((a,b)=>b.s-a.s);
+  const evs=cars.filter(c=>c.ev);
+  for(const c of cars){
+    c.blink+=dt;
+    let desired=c.maxSpeed, offsetTarget=0;
+    const list=byPath[c.from+c.lane]; let leader=null;
+    for(const o of list){ if(o!==c && o.s>c.s){leader=o;break;} }
+    if(leader){ const gap=leader.s-c.s-(leader.len+c.len)/2-9; desired=Math.min(desired,Math.max(0,(gap-4)*2.4)); }
+    if(!carSignalAllows(c) && nearStop(c)){
+      const d=c.path.stopS-c.s-c.len*0.45;
+      desired=Math.min(desired,Math.max(0,d*2.8));
+    }
+    // Yield to pedestrians on crosswalks / turning path
+    for(const p of peds){ if(!p.active) continue;
+      const aheadX=c.x+Math.cos(c.a)*34, aheadY=c.y+Math.sin(c.a)*34;
+      const d=Math.min(Math.hypot(p.x-c.x,p.y-c.y),Math.hypot(p.x-aheadX,p.y-aheadY));
+      if(d<42 && c.s<c.path.stopS+190){ desired=Math.min(desired,Math.max(0,(d-24)*2.4)); break; }
+    }
+
+    // Pull aside for emergency vehicle approaching from behind
+    for(const ev of evs){ if(ev===c) continue;
+      const dx=c.x-ev.x,dy=c.y-ev.y,d=Math.hypot(dx,dy);
+      const forward=dx*Math.cos(ev.a)+dy*Math.sin(ev.a);
+      if(d<230 && forward>-15 && forward<d*0.98){ offsetTarget=c.lane===0?-8:9; desired=Math.min(desired, c.s<ev.s+30?12:38); }
+    }
+    c.offsetTarget=offsetTarget; c.offset+=(c.offsetTarget-c.offset)*Math.min(1,dt*3.2);
+    // Smooth acceleration & braking
+    const accel=desired>c.speed?46:-105;
+    c.speed+=Math.sign(desired-c.speed)*Math.min(Math.abs(desired-c.speed),Math.abs(accel)*dt);
+    c.speed=Math.max(0,c.speed);
+    if(c.speed<8) c.wait+=dt;
+    c.s+=c.speed*dt;
+    const p=samplePath(c.path,c.s);
+    // right normal for lateral offset
+    c.x=p.x-Math.sin(p.a)*c.offset; c.y=p.y+Math.cos(p.a)*c.offset; c.a=p.a;
+  }
+  // Exact-route spacing everywhere (including exit lanes)
+  const exact={}; for(const c of cars){ const key=c.from+c.lane+c.turn; (exact[key]||(exact[key]=[])).push(c); }
+  for(const k in exact){ const arr=exact[k].sort((a,b)=>b.s-a.s);
+    for(let i=1;i<arr.length;i++){ const lead=arr[i-1],c=arr[i],minGap=(lead.len+c.len)/2+5;
+      if(lead.s-c.s<minGap){ c.s=Math.max(0,lead.s-minGap);const p=samplePath(c.path,c.s);c.x=p.x-Math.sin(p.a)*c.offset;c.y=p.y+Math.cos(p.a)*c.offset;c.a=p.a;c.speed=0; }
+    }
+  }
+  // Hard non-overlap constraint for vehicles sharing an approach corridor
+  for(const key in byPath){
+    const arr=byPath[key].filter(c=>c.s<c.path.stopS+70).sort((a,b)=>b.s-a.s);
+    for(let i=1;i<arr.length;i++){ const lead=arr[i-1], c=arr[i], minGap=(lead.len+c.len)/2+6;
+      if(lead.s-c.s<minGap){ c.s=Math.max(0,lead.s-minGap); const p=samplePath(c.path,c.s); c.x=p.x-Math.sin(p.a)*c.offset; c.y=p.y+Math.cos(p.a)*c.offset; c.a=p.a; c.speed=0; }
+    }
+  }
+  for(let i=cars.length-1;i>=0;i--){ const c=cars[i]; if(c.s>=c.path.total-2){ cars.splice(i,1); passed++; totalWait+=c.wait; completedTrips++; } }
+}
+
+// ---------- Rendering ----------
+const BUILDINGS=[];
+for(const sx of [-1,1]) for(const sy of [-1,1]){
+  BUILDINGS.push({x:sx*168,y:sy*168,w:150,h:150,hue:Math.random()});
+  BUILDINGS.push({x:sx*360,y:sy*155,w:170,h:125,hue:Math.random()});
+  BUILDINGS.push({x:sx*165,y:sy*360,w:130,h:175,hue:Math.random()});
+  BUILDINGS.push({x:sx*365,y:sy*360,w:185,h:185,hue:Math.random()});
+}
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r);ctx.fill();}
+function drawWorld(){
+  ctx.save(); ctx.translate(vw/2,vh/2); ctx.scale(scale,scale); ctx.translate(0,camY);
+  const isNight=getNight();
+  // Ground & grass blocks
+  ctx.fillStyle='#26342e'; ctx.fillRect(-1100,-1100,2200,2200);
+  // Sidewalk slabs
+  ctx.fillStyle='#8d99a6';
+  ctx.fillRect(-W_ROAD-22,-1100,(W_ROAD+22)*2,2200);
+  ctx.fillRect(-1100,-W_ROAD-22,2200,(W_ROAD+22)*2);
+  // Corner plaza cutouts back to block paving
+  ctx.fillStyle='#727f8d';
+  for(const sx of [-1,1]) for(const sy of [-1,1]) ctx.fillRect(sx>0?W_ROAD+22:-950, sy>0?W_ROAD+22:-950, 928,928);
+  // Asphalt
+  ctx.fillStyle='#252d38';
+  ctx.fillRect(-W_ROAD,-1100,W_ROAD*2,2200); ctx.fillRect(-1100,-W_ROAD,2200,W_ROAD*2);
+  ctx.fillStyle='#222a35'; ctx.fillRect(-W_ROAD,-W_ROAD,W_ROAD*2,W_ROAD*2);
+  // Lane markings
+  ctx.strokeStyle='rgba(235,205,95,.72)'; ctx.lineWidth=2;
+  for(const side of [-1,1]){
+    ctx.beginPath();ctx.moveTo(side*3,-1100);ctx.lineTo(side*3,-126);ctx.moveTo(side*3,126);ctx.lineTo(side*3,1100);
+    ctx.moveTo(-1100,side*3);ctx.lineTo(-126,side*3);ctx.moveTo(126,side*3);ctx.lineTo(1100,side*3);ctx.stroke();
+  }
+  ctx.strokeStyle='rgba(225,233,242,.55)'; ctx.lineWidth=2; ctx.setLineDash([18,20]);
+  for(const off of [-36,36]){
+    ctx.beginPath();ctx.moveTo(off,-1100);ctx.lineTo(off,-130);ctx.moveTo(off,130);ctx.lineTo(off,1100);
+    ctx.moveTo(-1100,off);ctx.lineTo(-130,off);ctx.moveTo(130,off);ctx.lineTo(1100,off);ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  // Crosswalk zebra + stop bars
+  ctx.fillStyle='rgba(235,240,247,.82)';
+  for(const s of [-1,1]){
+    for(let k=-60;k<=60;k+=12){
+      ctx.fillRect(k-4,s*96-9,8,18); // north/south crosswalks (across vertical road)
+      ctx.fillRect(s*96-9,k-4,18,8);
+    }
+    ctx.fillRect(-W_ROAD,s*120-2,W_ROAD*2,4); ctx.fillRect(s*120-2,-W_ROAD,4,W_ROAD*2);
+  }
+  // Buildings + rooftop details
+  for(const b of BUILDINGS){
+    ctx.fillStyle='rgba(0,0,0,.26)'; ctx.fillRect(b.x-b.w/2+8,b.y-b.h/2+12,b.w,b.h);
+    ctx.fillStyle=b.hue<.33?'#475569':b.hue<.66?'#536273':'#5c534e'; ctx.fillRect(b.x-b.w/2,b.y-b.h/2,b.w,b.h);
+    ctx.strokeStyle='rgba(255,255,255,.14)';ctx.lineWidth=3;ctx.strokeRect(b.x-b.w/2,b.y-b.h/2,b.w,b.h);
+    ctx.fillStyle='rgba(20,28,38,.35)';ctx.fillRect(b.x-b.w/2+18,b.y-b.h/2+18,b.w-36,b.h-36);
+    ctx.fillStyle='#64748b';ctx.fillRect(b.x-22,b.y-18,44,30);
+    if(isNight){ctx.fillStyle='rgba(251,191,36,.25)';for(let i=-b.w/2+12;i<b.w/2-10;i+=22){ctx.fillRect(b.x+i,b.y-b.h/2-2,11,4);ctx.fillRect(b.x+i,b.y+b.h/2-2,11,4);}}
+  }
+  // Street trees & lamps
+  for(const s of [-1,1]) for(let t=175;t<700;t+=72){
+    drawTree(s*86,t); drawTree(t,s*86);
+    drawLampPost(s*82,t+28,isNight); drawLampPost(t+28,s*82,isNight);
+  }
+  // Traffic lights poles & signals on 4 corners
+  drawSignals(isNight);
+  ctx.restore();
+}
+function drawTree(x,y){ctx.fillStyle='rgba(0,0,0,.25)';ctx.beginPath();ctx.arc(x+4,y+6,17,0,7);ctx.fill();ctx.fillStyle='#2d6a4f';ctx.beginPath();ctx.arc(x,y,16,0,7);ctx.fill();ctx.fillStyle='#40916c';ctx.beginPath();ctx.arc(x-4,y-4,10,0,7);ctx.fill();}
+function drawLampPost(x,y,night){ctx.fillStyle='#cbd5e1';ctx.beginPath();ctx.arc(x,y,3,0,7);ctx.fill(); if(night){const g=ctx.createRadialGradient(x,y,4,x,y,95);g.addColorStop(0,'rgba(253,224,71,.22)');g.addColorStop(1,'rgba(253,224,71,0)');ctx.fillStyle=g;ctx.beginPath();ctx.arc(x,y,95,0,7);ctx.fill();}}
+function drawSignals(night){
+  // Heads positioned near right side of each approach
+  const places=[
+    {from:'N',x:-W_ROAD-9,y:-124,ang:0},{from:'N',x:-36,y:-124,ang:0},
+    {from:'S',x:W_ROAD+9,y:124,ang:Math.PI},{from:'S',x:36,y:124,ang:Math.PI},
+    {from:'E',x:124,y:-W_ROAD-9,ang:-Math.PI/2},{from:'E',x:124,y:-36,ang:-Math.PI/2},
+    {from:'W',x:-124,y:W_ROAD+9,ang:Math.PI/2},{from:'W',x:-124,y:36,ang:Math.PI/2}
+  ];
+  for(const pl of places){
+    ctx.save();ctx.translate(pl.x,pl.y);ctx.rotate(pl.ang);
+    ctx.fillStyle='#0f172a';rr(-10,-20,20,40,5);
+    const inner=Math.abs(pl.x)<60||Math.abs(pl.y)<60;
+    const st=inner?signalState(pl.from,'left'):signalState(pl.from,'straight');
+    const on=(y,col,active)=>{ctx.fillStyle=active?col:'#1e293b';ctx.beginPath();ctx.arc(0,y,5,0,7);ctx.fill();if(active&&night){ctx.shadowColor=col;ctx.shadowBlur=14;ctx.fill();ctx.shadowBlur=0;}};
+    on(-11,'#ef4444',st==='red'); on(0,'#f59e0b',st==='yellow'); on(11,'#22c55e',st==='green');
+    if(inner&&st==='green'){ctx.strokeStyle='#052e16';ctx.lineWidth=1.5;ctx.beginPath();ctx.moveTo(1,14);ctx.lineTo(-2,11);ctx.lineTo(1,8);ctx.stroke();}
+    ctx.restore();
+  }
+  // Pedestrian signals at crosswalk corners
+  for(const s of [-1,1]) for(const t of [-1,1]){
+    const wx=s*(W_ROAD+13), wy=t*98;
+    const walk=pedWalk('EW'); // horizontal-crossing N/S roads uses EW ped axis
+    ctx.fillStyle=walk?'#22c55e':'#ef4444';ctx.beginPath();ctx.arc(wx,wy,3.5,0,7);ctx.fill();
+    const wx2=t*98, wy2=s*(W_ROAD+13), walk2=pedWalk('NS');
+    ctx.fillStyle=walk2?'#22c55e':'#ef4444';ctx.beginPath();ctx.arc(wx2,wy2,3.5,0,7);ctx.fill();
+  }
+}
+function drawEntities(){
+  ctx.save(); ctx.translate(vw/2,vh/2); ctx.scale(scale,scale); ctx.translate(0,camY);
+  const night=getNight();
+  if(night){
+    // Headlight cones additive-ish
+    for(const c of cars){
+      ctx.save();ctx.translate(c.x,c.y);ctx.rotate(c.a);
+      const g=ctx.createLinearGradient(10,0,105,0);g.addColorStop(0,'rgba(254,240,138,.30)');g.addColorStop(1,'rgba(254,240,138,0)');
+      ctx.fillStyle=g;ctx.beginPath();ctx.moveTo(10,-6);ctx.lineTo(112,-34);ctx.lineTo(112,34);ctx.lineTo(10,6);ctx.closePath();ctx.fill();
+      ctx.restore();
+    }
+  }
+  for(const p of peds){
+    ctx.fillStyle='rgba(0,0,0,.35)';ctx.beginPath();ctx.arc(p.x+2,p.y+3,5,0,7);ctx.fill();
+    ctx.fillStyle=p.color;ctx.beginPath();ctx.arc(p.x,p.y,4.6,0,7);ctx.fill();
+    ctx.fillStyle='#f8fafc';ctx.beginPath();ctx.arc(p.x,p.y,2,0,7);ctx.fill();
+  }
+  for(const c of cars){
+    ctx.save();ctx.translate(c.x,c.y);ctx.rotate(c.a);
+    ctx.fillStyle='rgba(0,0,0,.4)';rr(-c.len/2+2,-c.w/2+3,c.len,c.w,4);
+    ctx.fillStyle=c.color;rr(-c.len/2,-c.w/2,c.len,c.w,4);
+    ctx.fillStyle='#1e293b';rr(-c.len*0.22,-c.w/2+2.4,c.len*0.46,c.w-4.8,3);
+    ctx.fillStyle='#fef08a';ctx.fillRect(c.len/2-2,-c.w/2+2,2,3);ctx.fillRect(c.len/2-2,c.w/2-5,2,3);
+    if(c.speed<5){ctx.fillStyle='#ef4444';ctx.fillRect(-c.len/2,-c.w/2+2,2,3);ctx.fillRect(-c.len/2,c.w/2-5,2,3);}
+    if(c.ev){
+      const flash=Math.sin(c.blink*14)>0;
+      ctx.fillStyle=flash?'#ef4444':'#3b82f6';ctx.fillRect(-3,-c.w/2+1,6,c.w-2);
+      ctx.strokeStyle=flash?'rgba(239,68,68,.55)':'rgba(59,130,246,.55)';ctx.lineWidth=2;ctx.beginPath();ctx.arc(0,0,c.len*0.85+Math.sin(c.blink*10)*5,0,7);ctx.stroke();
+    }
+    ctx.restore();
+  }
+  ctx.restore();
+}
+function getNight(){
+  // dayTime in [0,1): 0.25 morning-ish noon, night around .75
+  return dayTime>0.52 || dayTime<0.12;
+}
+function drawOverlay(){
+  const n=getNight(), t=dayTime;
+  let dark=0;
+  if(t>=0.48&&t<0.58) dark=(t-0.48)/0.1*0.62;
+  else if(t>=0.58||t<0.1) dark=0.62;
+  else if(t>=0.1&&t<0.2) dark=(1-(t-0.1)/0.1)*0.62;
+  if(dark>0){ ctx.fillStyle=`rgba(5,11,28,${dark})`;ctx.fillRect(0,0,vw,vh);
+    // Re-draw glow accents lightly above darkness via screen blend
+    ctx.save();ctx.globalCompositeOperation='lighter';ctx.translate(vw/2,vh/2);ctx.scale(scale,scale);ctx.translate(0,camY);
+    for(const c of cars){ctx.save();ctx.translate(c.x,c.y);ctx.rotate(c.a);const g=ctx.createLinearGradient(10,0,120,0);g.addColorStop(0,'rgba(253,230,138,.24)');g.addColorStop(1,'rgba(253,230,138,0)');ctx.fillStyle=g;ctx.beginPath();ctx.moveTo(12,-6);ctx.lineTo(125,-34);ctx.lineTo(125,34);ctx.lineTo(12,6);ctx.fill();ctx.restore();}
+    ctx.restore();
+  }
+}
+function frameDraw(){ ctx.setTransform(dpr,0,0,dpr,0,0); ctx.clearRect(0,0,vw,vh); drawWorld(); drawEntities(); drawOverlay(); }
+
+const qEl=document.getElementById('queues');
+qEl.innerHTML=DIRS.map(d=>`<div class="qrow"><span>${DNAME[d]}</span><b id="q${d}">0</b><div class="qbar"><i id="qb${d}"></i></div></div>`).join('');
+setInterval(()=>{
+  document.getElementById('passed').textContent=passed;
+  document.getElementById('wait').textContent=(completedTrips?totalWait/completedTrips:0).toFixed(1)+'s';
+  for(const d of DIRS){ const q=cars.filter(c=>c.from===d&&c.speed<10&&c.s<c.path.stopS+30).length;
+    document.getElementById('q'+d).textContent=q; document.getElementById('qb'+d).style.width=Math.min(100,q*10)+'%'; }
+  document.getElementById('phaseText').textContent=PHASES[phaseIdx].name+' · '+Math.ceil(PHASES[phaseIdx].dur-phaseT)+'s';
+},250);
+
+document.getElementById('density').oninput=e=>{density=+e.target.value;document.getElementById('densityVal').textContent=density+'%';};
+document.getElementById('speed').oninput=e=>{simSpeed=+e.target.value;document.getElementById('speedVal').textContent=simSpeed.toFixed(1)+'×';};
+document.getElementById('pause').onclick=e=>{paused=!paused;e.target.textContent=paused?'Resume':'Pause';document.getElementById('liveText').textContent=paused?'PAUSED':'LIVE';document.getElementById('liveDot').style.background=paused?'#fbbf24':'#4ade80';};
+document.getElementById('emergency').onclick=()=>{ if(evCooldown>0)return; for(let i=0;i<4;i++){ if(spawnCar(true,DIRS[evSide++%4])){evCooldown=1.2;break;} } };
+addEventListener('keydown',e=>{ if(e.code==='Space'){e.preventDefault();document.getElementById('pause').click();} if(e.key==='e'||e.key==='E')document.getElementById('emergency').click(); });
+
+let last=performance.now(), spawnAcc=0, pedAcc=0;
+function loop(now){
+  const realDt=Math.min(0.05,(now-last)/1000); last=now;
+  if(!paused){ const dt=realDt*simSpeed; simTime+=dt; dayTime=(dayTime+dt/95)%1;
+    phaseT+=dt; if(phaseT>=PHASES[phaseIdx].dur){phaseT-=PHASES[phaseIdx].dur;phaseIdx=(phaseIdx+1)%PHASES.length;}
+    spawnAcc+=dt*(0.25+density/100*2.5);
+    while(spawnAcc>=1){spawnAcc-=1; if(cars.length<145) spawnCar();}
+    pedAcc+=dt; if(pedAcc>1.6){pedAcc=0;if(peds.length<36)spawnPed();}
+    updateCars(dt); updatePeds(dt);
+  }
+  frameDraw(); requestAnimationFrame(loop);
+}
+// Pre-warm modest traffic for lively initial view
+for(let i=0;i<18;i++) spawnCar();
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
